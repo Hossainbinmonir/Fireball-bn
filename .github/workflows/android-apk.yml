@@ -23,18 +23,39 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Prepare Gradle wrapper & debug keystore
+      - name: Set up Android SDK (API 36)
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-36
+            build-tools;36.0.0
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
+      - name: Prepare Gradle wrapper, Firebase config & debug keystore
         run: |
           chmod +x gradlew
+          if [ ! -f app/google-services.json ]; then
+            echo "::error::Missing app/google-services.json in repository. Push app/google-services.json or add it before building."
+            exit 1
+          fi
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
+          fi
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: ./gradlew :app:assembleDebug --no-daemon --console=plain
 
       - name: Upload APK artifact for phone testing
         uses: actions/upload-artifact@v4
