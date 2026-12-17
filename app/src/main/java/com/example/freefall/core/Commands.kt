@@ -113,8 +113,16 @@ object CommandParser {
         }
     }
 
-    fun parseScript(text: String): List<ActionCommand> =
-        text.lineSequence().mapNotNull { parseLine(it) }.toList()
+    private val thinkBlockRegex = Regex("(?s)<think>.*?</think>")
+    private val codeFenceRegex = Regex("^```.*$")
+
+    fun parseScript(text: String): List<ActionCommand> {
+        val cleaned = thinkBlockRegex.replace(text, "")
+        return cleaned.lineSequence()
+            .filterNot { codeFenceRegex.matches(it.trim()) }
+            .mapNotNull { parseLine(it) }
+            .toList()
+    }
 
     private fun parseDraw(kind: DrawKind, rest: String, raw: String): ActionCommand.Draw {
         val tokens = tokenize(rest)

@@ -23,63 +23,120 @@ enum class ProviderKind(
     val id: String,
     val displayName: String,
     val needsKey: Boolean,
+    val needsBaseUrl: Boolean,
+    val defaultBaseUrl: String,
     val defaultModel: String,
+    val presetModels: List<String>,
     val summary: String
 ) {
     GEMINI_AI(
         id = "gemini_ai",
         displayName = "Gemini (Firebase AI)",
         needsKey = false,
+        needsBaseUrl = false,
+        defaultBaseUrl = "",
         defaultModel = "gemini-4-hydrogen",
-        summary = "Built-in streaming cloud planner with automatic flash-lite failover"
+        presetModels = listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite"),
+        summary = "Built-in Firebase planner (requires valid Firebase App Check token)"
+    ),
+    GROQ(
+        id = "groq",
+        displayName = "Groq (Ultra Fast)",
+        needsKey = true,
+        needsBaseUrl = false,
+        defaultBaseUrl = "https://api.groq.com/openai/v1",
+        defaultModel = "llama-3.3-70b-versatile",
+        presetModels = listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"),
+        summary = "Fast inference with Groq API key (Llama 3.3, Qwen)"
+    ),
+    GROK(
+        id = "grok",
+        displayName = "Grok (xAI)",
+        needsKey = true,
+        needsBaseUrl = false,
+        defaultBaseUrl = "https://api.x.ai/v1",
+        defaultModel = "grok-3-mini",
+        presetModels = listOf("grok-3-mini", "grok-3-fast", "grok-2-latest"),
+        summary = "Connect your own xAI Grok API key"
+    ),
+    CUSTOM_OPENAI(
+        id = "custom_openai",
+        displayName = "Custom AI API",
+        needsKey = false,
+        needsBaseUrl = true,
+        defaultBaseUrl = "https://api.groq.com/openai/v1",
+        defaultModel = "llama-3.3-70b-versatile",
+        presetModels = listOf("llama-3.3-70b-versatile", "grok-3-mini", "gpt-4.1-mini"),
+        summary = "Any OpenAI-compatible URL + API Key + Model (Together, Mistral, Gemini REST, local)"
     ),
     LOCAL_HEURISTIC(
         id = "local_heuristic",
         displayName = "Local Heuristic",
         needsKey = false,
+        needsBaseUrl = false,
+        defaultBaseUrl = "",
         defaultModel = "on-device-element-matcher",
+        presetModels = listOf("on-device-element-matcher"),
         summary = "Zero-network deterministic planner over accessible UI elements"
     ),
     DEMO(
         id = "demo",
         displayName = "Demo Mode",
         needsKey = false,
+        needsBaseUrl = false,
+        defaultBaseUrl = "",
         defaultModel = "scripted-demo",
+        presetModels = listOf("scripted-demo"),
         summary = "Instant offline showcase for Sandbox & Dry-run preview"
     ),
     OPENROUTER(
         id = "openrouter",
         displayName = "OpenRouter",
         needsKey = true,
+        needsBaseUrl = false,
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
         defaultModel = "anthropic/claude-3.7-sonnet",
+        presetModels = listOf("anthropic/claude-3.7-sonnet", "google/gemini-2.5-flash", "openai/gpt-4.1-mini"),
         summary = "Connect your own OpenRouter API key"
     ),
     OPENAI(
         id = "openai",
         displayName = "OpenAI",
         needsKey = true,
+        needsBaseUrl = false,
+        defaultBaseUrl = "https://api.openai.com/v1",
         defaultModel = "gpt-4.1-mini",
+        presetModels = listOf("gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1"),
         summary = "Connect your own OpenAI API key"
     ),
     ANTHROPIC(
         id = "anthropic",
         displayName = "Anthropic",
         needsKey = true,
+        needsBaseUrl = false,
+        defaultBaseUrl = "https://api.anthropic.com/v1",
         defaultModel = "claude-sonnet-4-20250514",
+        presetModels = listOf("claude-sonnet-4-20250514", "claude-3-5-haiku-latest"),
         summary = "Connect your own Anthropic API key"
     ),
     DEEPSEEK(
         id = "deepseek",
         displayName = "DeepSeek",
         needsKey = true,
+        needsBaseUrl = false,
+        defaultBaseUrl = "https://api.deepseek.com/v1",
         defaultModel = "deepseek-chat",
+        presetModels = listOf("deepseek-chat", "deepseek-reasoner"),
         summary = "Connect your own DeepSeek API key"
     ),
     OLLAMA(
         id = "ollama",
         displayName = "Ollama (Local)",
         needsKey = false,
+        needsBaseUrl = true,
+        defaultBaseUrl = "http://127.0.0.1:11434",
         defaultModel = "qwen2.5:7b",
+        presetModels = listOf("qwen2.5:7b", "llama3.2:3b"),
         summary = "Connect to a local Ollama endpoint on LAN/localhost"
     )
 }

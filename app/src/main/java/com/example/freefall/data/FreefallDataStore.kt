@@ -27,6 +27,7 @@ data class UserPreferences(
     val mode: RunMode = RunMode.DRIVE,
     val providerId: String = ProviderKind.GEMINI_AI.id,
     val customModelName: String = "",
+    val customBaseUrl: String = ProviderKind.CUSTOM_OPENAI.defaultBaseUrl,
     val ollamaUrl: String = "http://127.0.0.1:11434",
     val confirmDelaySeconds: Int = 5,
     val confirmEveryAction: Boolean = false,
@@ -53,12 +54,18 @@ class FreefallStorage(private val context: Context) {
 
     private val historyFile by lazy { File(context.filesDir, "freefall_history.json") }
 
+    val firebaseConfigured: Boolean by lazy { isFirebaseAiConfigured(context) }
+
+    private val defaultProviderId: String
+        get() = if (firebaseConfigured) ProviderKind.GEMINI_AI.id else ProviderKind.LOCAL_HEURISTIC.id
+
     private object Keys {
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val DISCLOSURE_ACCEPTED = booleanPreferencesKey("disclosure_accepted")
         val RUN_MODE = stringPreferencesKey("run_mode")
         val PROVIDER_ID = stringPreferencesKey("provider_id")
         val CUSTOM_MODEL = stringPreferencesKey("custom_model")
+        val CUSTOM_BASE_URL = stringPreferencesKey("custom_base_url")
         val OLLAMA_URL = stringPreferencesKey("ollama_url")
         val CONFIRM_DELAY = intPreferencesKey("confirm_delay")
         val CONFIRM_EVERY = booleanPreferencesKey("confirm_every")
@@ -86,12 +93,21 @@ class FreefallStorage(private val context: Context) {
             runCatching { json.decodeFromString<List<AppNote>>(it) }.getOrNull()
         } ?: emptyList()
 
+        val savedProvider = prefs[Keys.PROVIDER_ID] ?: defaultProviderId
+        val activeProvider = ProviderKind.entries.firstOrNull { it.id == savedProvider }
+            ?: ProviderKind.LOCAL_HEURISTIC
+
         UserPreferences(
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             disclosureAccepted = prefs[Keys.DISCLOSURE_ACCEPTED] ?: false,
             mode = mode,
-            providerId = prefs[Keys.PROVIDER_ID] ?: ProviderKind.GEMINI_AI.id,
-            customModelName = prefs[Keys.CUSTOM_MODEL] ?: "",
+            providerId = activeProvider.id,
+            customModelName = getProviderModel(activeProvider.id).ifBlank {
+                if (prefs[Keys.PROVIDER_ID] == null) "" else (prefs[Keys.CUSTOM_MODEL] ?: "")
+            },
+            customBaseUrl = getProviderBaseUrl(activeProvider.id).ifBlank {
+                prefs[Keys.CUSTOM_BASE_URL] ?: activeProvider.defaultBaseUrl
+            },
             ollamaUrl = prefs[Keys.OLLAMA_URL] ?: "http://127.0.0.1:11434",
             confirmDelaySeconds = (prefs[Keys.CONFIRM_DELAY] ?: 5).coerceIn(1, 10),
             confirmEveryAction = prefs[Keys.CONFIRM_EVERY] ?: false,
@@ -119,17 +135,39 @@ class FreefallStorage(private val context: Context) {
         context.freefallDataStore.edit { it[Keys.RUN_MODE] = mode.name }
     }
 
-    suspend fun setProvider(providerId: String, customModel: String? = null) {
+    suspend fun setProvider(providerId: String, customModel: String? = null, customBaseUrl: String? = null) {
+        if (customModel != null) {
+            setProviderModel(providerId, customModel)
+        }
+        if (customBaseUrl != null) {
+            setProviderBaseUrl(providerId, customBaseUrl)
+        }
+        val resolvedModel = customModel?.trim() ?: getProviderModel(providerId)
+        val resolvedUrl = customBaseUrl?.trim() ?: getProviderBaseUrl(providerId)
         context.freefallDataStore.edit {
             it[Keys.PROVIDER_ID] = providerId
-            if (customModel != null) {
-                it[Keys.CUSTOM_MODEL] = customModel
-            }
+            it[Keys.CUSTOM_MODEL] = resolvedModel
+            it[Keys.CUSTOM_BASE_URL] = resolvedUrl
         }
     }
 
     suspend fun setOllamaUrl(url: String) {
+        setProviderBaseUrl(ProviderKind.OLLAMA.id, url)
         context.freefallDataStore.edit { it[Keys.OLLAMA_URL] = url.trim() }
+    }
+
+    fun getProviderModel(providerId: String): String =
+        keyPrefs.getString("model_$providerId", "").orEmpty()
+
+    fun setProviderModel(providerId: String, model: String) {
+        keyPrefs.edit().putString("model_$providerId", model.trim()).commit()
+    }
+
+    fun getProviderBaseUrl(providerId: String): String =
+        keyPrefs.getString("url_$providerId", "").orEmpty()
+
+    fun setProviderBaseUrl(providerId: String, url: String) {
+        keyPrefs.edit().putString("url_$providerId", url.trim()).commit()
     }
 
     suspend fun setSafetyConfig(delaySeconds: Int, confirmEvery: Boolean) {

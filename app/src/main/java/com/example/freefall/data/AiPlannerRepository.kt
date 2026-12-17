@@ -52,6 +52,39 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded"
 )
 
+private val PLANNER_SYSTEM_RULES = """
+    You are Freefall, a strict and cautious Android UI action planner.
+    Respond with valid action lines ONLY (no markdown code fences, no bullet points, no commentary).
+    Available commands:
+    press #N
+    type #N "text"
+    scroll 0 -260   (scroll down; positive dy scrolls up)
+    open "app or https url"
+    press android_back | press android_home
+    circle #N "hint"
+    highlight #N "hint"
+    arrow #N "hint"
+    say "short spoken note"
+    note "AppName" "short tip"
+    done "concise summary"
+
+    Critical Accuracy Rules (NEVER violate):
+    1. ONLY reference element IDs (#N) that explicitly appear in the Element Table. NEVER guess or invent an ID.
+    2. Only use `type #N "..."` on elements marked `(edit)` or `(tap,edit)`. Never type into buttons or password fields.
+    3. If Mode is GUIDE, NEVER output `press` or `type`—ONLY output `circle #N`, `highlight #N`, or `arrow #N` plus `say`/`done`.
+    4. Understand commands in Bengali or English accurately even if screen labels are in English or Bengali.
+    5. Write `say "..."` and `done "..."` messages in the requested ResponseLanguage.
+    6. If no visible element matches the goal safely, output ONLY `say "<short explanation>"` and `done "<explanation>"` instead of guessing wrong elements.
+    7. Keep plans minimal: 1 to 4 commands ending with `done "..."`.
+""".trimIndent()
+
+private val QA_SYSTEM_RULES = """
+    You are Freefall answering a user's question about what is currently on their Android screen.
+    Strictly base your answer ONLY on the visible Element Table and Active Window provided.
+    Never fabricate buttons, numbers, or text that are not listed in the Element Table.
+    Respond concisely in the requested ResponseLanguage (Bengali or English).
+""".trimIndent()
+
 data class PlanOutcome(
     val commands: List<ActionCommand>,
     val rawTranscript: String,
@@ -62,54 +95,17 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .build()
     }
 
     private val plannerSystemInstruction by lazy {
-        content {
-            text(
-                """
-                You are Freefall, a strict and cautious Android UI action planner.
-                Respond with valid action lines ONLY (no markdown code fences, no bullet points, no commentary).
-                Available commands:
-                press #N
-                type #N "text"
-                scroll 0 -260   (scroll down; positive dy scrolls up)
-                open "app or https url"
-                press android_back | press android_home
-                circle #N "hint"
-                highlight #N "hint"
-                arrow #N "hint"
-                say "short spoken note"
-                note "AppName" "short tip"
-                done "concise summary"
-
-                Critical Accuracy Rules (NEVER violate):
-                1. ONLY reference element IDs (#N) that explicitly appear in the Element Table. NEVER guess or invent an ID.
-                2. Only use `type #N "..."` on elements marked `(edit)` or `(tap,edit)`. Never type into buttons or password fields.
-                3. If Mode is GUIDE, NEVER output `press` or `type`—ONLY output `circle #N`, `highlight #N`, or `arrow #N` plus `say`/`done`.
-                4. Understand commands in Bengali or English accurately even if screen labels are in English or Bengali.
-                5. Write `say "..."` and `done "..."` messages in the requested ResponseLanguage.
-                6. If no visible element matches the goal safely, output ONLY `say "<short explanation>"` and `done "<explanation>"` instead of guessing wrong elements.
-                7. Keep plans minimal: 1 to 4 commands ending with `done "..."`.
-                """.trimIndent()
-            )
-        }
+        content { text(PLANNER_SYSTEM_RULES) }
     }
 
     private val qaSystemInstruction by lazy {
-        content {
-            text(
-                """
-                You are Freefall answering a user's question about what is currently on their Android screen.
-                Strictly base your answer ONLY on the visible Element Table and Active Window provided.
-                Never fabricate buttons, numbers, or text that are not listed in the Element Table.
-                Respond concisely in the requested ResponseLanguage (Bengali or English).
-                """.trimIndent()
-            )
-        }
+        content { text(QA_SYSTEM_RULES) }
     }
 
     private fun buildGeminiModel(
@@ -150,6 +146,7 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         appLabel: String,
         provider: ProviderKind,
         customModel: String,
+        customBaseUrl: String,
         ollamaUrl: String,
         memoryFacts: List<String>,
         appNotes: List<AppNote>,
@@ -166,27 +163,44 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
                 PlanOutcome(cmds, transcript, provider.defaultModel)
             }
             ProviderKind.GEMINI_AI -> {
-                var modelUsed = "gemini-4-hydrogen"
-                val text = runWithFallback(
-                    primary = primaryPlannerModel,
-                    fallback = fallbackPlannerModel
-                ) { model, isFallback ->
-                    modelUsed = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen"
-                    val acc = StringBuilder()
-                    val lineParser = LineParser()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            acc.append(delta)
-                            lineParser.feed(delta)
-                            onStreamChunk(acc.toString())
-                        }
-                    }
-                    acc.toString()
+                if (!storage.firebaseConfigured) {
+                    return fallbackOnFirebaseTokenFailure(goal, mode, elements, responseLanguage, onStreamChunk)
                 }
-                val parsed = CommandParser.parseScript(text)
-                PlanOutcome(parsed, text, modelUsed)
+                var modelUsed = "gemini-4-hydrogen"
+                try {
+                    val text = runWithFallback(
+                        primary = primaryPlannerModel,
+                        fallback = fallbackPlannerModel
+                    ) { model, isFallback ->
+                        modelUsed = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen"
+                        val acc = StringBuilder()
+                        val lineParser = LineParser()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                acc.append(delta)
+                                lineParser.feed(delta)
+                                onStreamChunk(acc.toString())
+                            }
+                        }
+                        acc.toString()
+                    }
+                    val parsed = CommandParser.parseScript(text)
+                    PlanOutcome(parsed, text, modelUsed)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (isFirebaseTokenFailure(e)) {
+                        Log.w(TAG, "Firebase AI token/AppCheck error; running fallback", e)
+                        fallbackOnFirebaseTokenFailure(goal, mode, elements, responseLanguage, onStreamChunk)
+                    } else {
+                        throw e
+                    }
+                }
             }
+            ProviderKind.GROQ,
+            ProviderKind.GROK,
+            ProviderKind.CUSTOM_OPENAI,
             ProviderKind.OPENROUTER,
             ProviderKind.OPENAI,
             ProviderKind.ANTHROPIC,
@@ -196,8 +210,9 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
                 val text = callExternalProvider(
                     provider = provider,
                     modelName = modelName,
-                    systemText = "You output Freefall UI action lines only: press #N, type #N \"...\", scroll 0 -260, open \"...\", circle #N \"...\", say \"...\", done \"...\".",
+                    systemText = PLANNER_SYSTEM_RULES,
                     userText = prompt,
+                    customBaseUrl = customBaseUrl,
                     ollamaUrl = ollamaUrl
                 )
                 onStreamChunk(text)
@@ -212,6 +227,7 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         appLabel: String,
         provider: ProviderKind,
         customModel: String,
+        customBaseUrl: String,
         ollamaUrl: String,
         responseLanguage: String = "bn",
         onStreamText: (String) -> Unit
@@ -222,35 +238,51 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
 
         return when (provider) {
             ProviderKind.DEMO, ProviderKind.LOCAL_HEURISTIC -> {
-                val interactive = elements.filter { it.clickable || it.editable }.take(6)
-                val summary = if (elements.isEmpty()) {
-                    "No UI elements are currently inspected on \"$appLabel\"."
-                } else {
-                    "On $appLabel I can see ${elements.size} elements, including: " +
-                        interactive.joinToString(", ") { "#${it.id} ${it.label.ifBlank { it.role }}" } + "."
-                }
+                val summary = buildOfflineScreenAnswer(appLabel, elements, responseLanguage)
                 onStreamText(summary)
                 summary to provider.defaultModel
             }
             ProviderKind.GEMINI_AI -> {
-                var modelUsed = "gemini-4-hydrogen"
-                val answer = runWithFallback(
-                    primary = primaryQaModel,
-                    fallback = fallbackQaModel
-                ) { model, isFallback ->
-                    modelUsed = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen"
-                    val acc = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            acc.append(delta)
-                            onStreamText(acc.toString())
-                        }
-                    }
-                    acc.toString()
+                if (!storage.firebaseConfigured) {
+                    val notice = firebaseTokenNotice(responseLanguage) + "\n\n" +
+                        buildOfflineScreenAnswer(appLabel, elements, responseLanguage)
+                    onStreamText(notice)
+                    return notice to "local-fallback"
                 }
-                answer to modelUsed
+                var modelUsed = "gemini-4-hydrogen"
+                try {
+                    val answer = runWithFallback(
+                        primary = primaryQaModel,
+                        fallback = fallbackQaModel
+                    ) { model, isFallback ->
+                        modelUsed = if (isFallback) "gemini-3.5-flash-lite" else "gemini-4-hydrogen"
+                        val acc = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                acc.append(delta)
+                                onStreamText(acc.toString())
+                            }
+                        }
+                        acc.toString()
+                    }
+                    answer to modelUsed
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (isFirebaseTokenFailure(e)) {
+                        val notice = firebaseTokenNotice(responseLanguage) + "\n\n" +
+                            buildOfflineScreenAnswer(appLabel, elements, responseLanguage)
+                        onStreamText(notice)
+                        notice to "local-fallback"
+                    } else {
+                        throw e
+                    }
+                }
             }
+            ProviderKind.GROQ,
+            ProviderKind.GROK,
+            ProviderKind.CUSTOM_OPENAI,
             ProviderKind.OPENROUTER,
             ProviderKind.OPENAI,
             ProviderKind.ANTHROPIC,
@@ -260,8 +292,9 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
                 val answer = callExternalProvider(
                     provider = provider,
                     modelName = modelName,
-                    systemText = "Answer concisely about the visible Android screen elements.",
+                    systemText = QA_SYSTEM_RULES,
                     userText = prompt,
+                    customBaseUrl = customBaseUrl,
                     ollamaUrl = ollamaUrl
                 )
                 onStreamText(answer)
@@ -270,53 +303,168 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         }
     }
 
-    suspend fun checkProviderKey(provider: ProviderKind, apiKey: String, ollamaUrl: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                when (provider) {
-                    ProviderKind.GEMINI_AI -> "Built-in Firebase AI Logic active (App Check protected)."
-                    ProviderKind.LOCAL_HEURISTIC, ProviderKind.DEMO -> "Offline mode ready."
-                    ProviderKind.OLLAMA -> {
-                        val base = ollamaUrl.trimEnd('/')
-                        val req = Request.Builder().url("$base/api/tags").get().build()
-                        httpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) error("Ollama responded HTTP ${resp.code}")
-                            "Ollama reachable at $base"
-                        }
+    suspend fun checkProviderKey(
+        provider: ProviderKind,
+        apiKey: String,
+        customBaseUrl: String,
+        ollamaUrl: String,
+        modelName: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            when (provider) {
+                ProviderKind.GEMINI_AI -> {
+                    if (!storage.firebaseConfigured) {
+                        error("This APK was built without Firebase project config. Select Groq, Grok, Custom AI API, or Local Heuristic.")
                     }
-                    ProviderKind.OPENROUTER, ProviderKind.OPENAI, ProviderKind.DEEPSEEK -> {
-                        require(apiKey.isNotBlank()) { "API key is empty." }
-                        val url = when (provider) {
-                            ProviderKind.OPENROUTER -> "https://openrouter.ai/api/v1/models"
-                            ProviderKind.DEEPSEEK -> "https://api.deepseek.com/models"
-                            else -> "https://api.openai.com/v1/models"
-                        }
-                        val req = Request.Builder()
-                            .url(url)
-                            .addHeader("Authorization", "Bearer $apiKey")
-                            .get()
-                            .build()
-                        httpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) error("${provider.displayName} rejected key (HTTP ${resp.code})")
-                            "${provider.displayName} key verified."
-                        }
+                    "Firebase AI configured (App Check: ${if (hasInjectedAppCheckDebugToken) "debug token active" else "requires Console registration on sideloaded phones"})."
+                }
+                ProviderKind.LOCAL_HEURISTIC, ProviderKind.DEMO -> "Offline mode ready."
+                ProviderKind.OLLAMA -> {
+                    val base = ollamaUrl.trim().trimEnd('/')
+                    require(base.startsWith("http://") || base.startsWith("https://")) {
+                        "Ollama URL must start with http:// or https://"
                     }
-                    ProviderKind.ANTHROPIC -> {
-                        require(apiKey.isNotBlank()) { "API key is empty." }
-                        val req = Request.Builder()
-                            .url("https://api.anthropic.com/v1/models")
-                            .addHeader("x-api-key", apiKey)
-                            .addHeader("anthropic-version", "2023-06-01")
-                            .get()
-                            .build()
-                        httpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) error("Anthropic rejected key (HTTP ${resp.code})")
-                            "Anthropic key verified."
+                    val req = Request.Builder().url("$base/api/tags").get().build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("Ollama HTTP ${resp.code}")
+                        "Ollama reachable at $base"
+                    }
+                }
+                ProviderKind.ANTHROPIC -> {
+                    require(apiKey.isNotBlank()) { "API key is empty." }
+                    val req = Request.Builder()
+                        .url("https://api.anthropic.com/v1/models")
+                        .addHeader("x-api-key", apiKey)
+                        .addHeader("anthropic-version", "2023-06-01")
+                        .get()
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) error("Anthropic rejected key (HTTP ${resp.code}): ${extractApiErrorMessage(raw)}")
+                        "Anthropic key verified."
+                    }
+                }
+                ProviderKind.GROQ,
+                ProviderKind.GROK,
+                ProviderKind.OPENROUTER,
+                ProviderKind.OPENAI,
+                ProviderKind.DEEPSEEK -> {
+                    require(apiKey.isNotBlank()) { "API key is empty." }
+                    val modelsUrl = resolveOpenAiModelsUrl(provider, customBaseUrl)
+                    val reqBuilder = Request.Builder()
+                        .url(modelsUrl)
+                        .addHeader("Authorization", "Bearer $apiKey")
+                        .get()
+                    if (provider == ProviderKind.OPENROUTER) {
+                        reqBuilder.addHeader("X-Title", "Freefall Android")
+                    }
+                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            error("${provider.displayName} rejected key (HTTP ${resp.code}): ${extractApiErrorMessage(raw)}")
+                        }
+                        "${provider.displayName} verified & ready."
+                    }
+                }
+                ProviderKind.CUSTOM_OPENAI -> {
+                    val base = customBaseUrl.trim()
+                    require(base.startsWith("http://") || base.startsWith("https://")) {
+                        "Base URL must start with https:// or http://"
+                    }
+                    val modelsUrl = resolveOpenAiModelsUrl(provider, base)
+                    val reqBuilder = Request.Builder().url(modelsUrl).get()
+                    if (apiKey.isNotBlank()) {
+                        reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+                    }
+                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful) {
+                            return@use "Custom AI API verified."
+                        }
+                        if (resp.code == 404 || resp.code == 405) {
+                            // Some OpenAI-compatible gateways only implement /chat/completions
+                            val chatUrl = resolveOpenAiChatUrl(provider, base)
+                            val targetModel = modelName.ifBlank { provider.defaultModel }
+                            val pingBody = JSONObject().apply {
+                                put("model", targetModel)
+                                put("max_tokens", 1)
+                                put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+                            }
+                            val pingBuilder = Request.Builder()
+                                .url(chatUrl)
+                                .post(pingBody.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            if (apiKey.isNotBlank()) {
+                                pingBuilder.addHeader("Authorization", "Bearer $apiKey")
+                            }
+                            httpClient.newCall(pingBuilder.build()).execute().use { chatResp ->
+                                val chatRaw = chatResp.body?.string().orEmpty()
+                                if (!chatResp.isSuccessful) {
+                                    error("Custom API error (HTTP ${chatResp.code}): ${extractApiErrorMessage(chatRaw)}")
+                                }
+                                "Custom AI API verified via chat endpoint."
+                            }
+                        } else {
+                            error("Custom API rejected (HTTP ${resp.code}): ${extractApiErrorMessage(raw)}")
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun fallbackOnFirebaseTokenFailure(
+        goal: String,
+        mode: RunMode,
+        elements: List<ElementNode>,
+        responseLanguage: String,
+        onStreamChunk: (String) -> Unit
+    ): PlanOutcome {
+        val (cmds, summary) = LocalDecider.decide(goal, elements, mode)
+        val hasActionableMatch = cmds.any { it !is ActionCommand.Inspect && it !is ActionCommand.Done && it !is ActionCommand.Say }
+        if (hasActionableMatch) {
+            onStreamChunk(summary)
+            return PlanOutcome(cmds, cmds.joinToString("\n") { it.raw }, "local-fallback")
+        }
+        error(firebaseTokenNotice(responseLanguage))
+    }
+
+    private fun firebaseTokenNotice(responseLanguage: String): String =
+        if (responseLanguage == "bn") {
+            "Firebase AI টোকেন এই APK বিল্ডে সক্রিয় নয় (Invalid Token)। সেটিংস → AI মডেল ও ব্রেইন থেকে Groq, Grok, Custom AI API অথবা Local Heuristic নির্বাচন করুন।"
+        } else {
+            "Firebase AI token is not active on this APK build (Invalid Token). Open Settings → Models & Brain to choose Groq, Grok, Custom AI API, or Local Heuristic."
+        }
+
+    private fun buildOfflineScreenAnswer(
+        appLabel: String,
+        elements: List<ElementNode>,
+        responseLanguage: String
+    ): String {
+        val interactive = elements.filter { it.clickable || it.editable }.take(6)
+        return if (elements.isEmpty()) {
+            if (responseLanguage == "bn") "\"$appLabel\" স্ক্রিনে কোনো এলিমেন্ট পাওয়া যায়নি।"
+            else "No UI elements are currently inspected on \"$appLabel\"."
+        } else {
+            val items = interactive.joinToString(", ") { "#${it.id} ${it.label.ifBlank { it.role }}" }
+            if (responseLanguage == "bn") "\"$appLabel\" স্ক্রিনে ${elements.size}টি এলিমেন্ট দেখা যাচ্ছে, যেমন: $items।"
+            else "On $appLabel I can see ${elements.size} elements, including: $items."
+        }
+    }
+
+    private fun isFirebaseTokenFailure(e: Throwable): Boolean {
+        val combined = generateSequence(e) { it.cause }
+            .mapNotNull { it.message?.lowercase() }
+            .joinToString(" | ")
+        return "invalid token" in combined ||
+            "app check" in combined ||
+            "appcheck" in combined ||
+            "attestation" in combined ||
+            "api key not valid" in combined ||
+            "api_key_invalid" in combined ||
+            "permission_denied" in combined ||
+            "unauthenticated" in combined ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined)
+    }
 
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
@@ -341,7 +489,9 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
             val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) return false
+            if ("app check" in msg || "invalid token" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) {
+                return false
+            }
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
         }
@@ -353,15 +503,17 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         modelName: String,
         systemText: String,
         userText: String,
+        customBaseUrl: String,
         ollamaUrl: String
     ): String = withContext(Dispatchers.IO) {
         val key = storage.getProviderApiKey(provider.id)
         if (provider.needsKey && key.isBlank()) {
-            error("No API key saved for ${provider.displayName}. Add one in Settings -> Models.")
+            error("No API key saved for ${provider.displayName}. Open Settings → Models & Brain to add one.")
         }
         val mediaType = "application/json; charset=utf-8".toMediaType()
         when (provider) {
             ProviderKind.OLLAMA -> {
+                val base = ollamaUrl.trim().ifBlank { provider.defaultBaseUrl }.trimEnd('/')
                 val bodyJson = JSONObject().apply {
                     put("model", modelName)
                     put("stream", false)
@@ -371,12 +523,12 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
                     })
                 }
                 val req = Request.Builder()
-                    .url("${ollamaUrl.trimEnd('/')}/api/chat")
+                    .url("$base/api/chat")
                     .post(bodyJson.toString().toRequestBody(mediaType))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) error("Ollama HTTP ${resp.code}: $raw")
+                    if (!resp.isSuccessful) error("Ollama HTTP ${resp.code}: ${extractApiErrorMessage(raw)}")
                     JSONObject(raw).getJSONObject("message").getString("content")
                 }
             }
@@ -397,16 +549,12 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) error("Anthropic HTTP ${resp.code}: $raw")
+                    if (!resp.isSuccessful) error("Anthropic HTTP ${resp.code}: ${extractApiErrorMessage(raw)}")
                     JSONObject(raw).getJSONArray("content").getJSONObject(0).getString("text")
                 }
             }
             else -> {
-                val endpoint = when (provider) {
-                    ProviderKind.OPENROUTER -> "https://openrouter.ai/api/v1/chat/completions"
-                    ProviderKind.DEEPSEEK -> "https://api.deepseek.com/v1/chat/completions"
-                    else -> "https://api.openai.com/v1/chat/completions"
-                }
+                val endpoint = resolveOpenAiChatUrl(provider, customBaseUrl)
                 val bodyJson = JSONObject().apply {
                     put("model", modelName)
                     put("temperature", 0.2)
@@ -415,22 +563,70 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
                         put(JSONObject().put("role", "user").put("content", userText))
                     })
                 }
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url(endpoint)
-                    .addHeader("Authorization", "Bearer $key")
                     .post(bodyJson.toString().toRequestBody(mediaType))
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
+                if (key.isNotBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $key")
+                }
+                if (provider == ProviderKind.OPENROUTER) {
+                    reqBuilder.addHeader("X-Title", "Freefall Android")
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) error("${provider.displayName} HTTP ${resp.code}: $raw")
-                    JSONObject(raw)
+                    if (!resp.isSuccessful) {
+                        error("${provider.displayName} HTTP ${resp.code}: ${extractApiErrorMessage(raw)}")
+                    }
+                    val messageObj = JSONObject(raw)
                         .getJSONArray("choices")
                         .getJSONObject(0)
                         .getJSONObject("message")
-                        .getString("content")
+                    messageObj.optString("content").ifBlank {
+                        error("${provider.displayName} returned an empty response.")
+                    }
                 }
             }
         }
+    }
+
+    private fun resolveOpenAiChatUrl(provider: ProviderKind, customBaseUrl: String): String {
+        if (provider != ProviderKind.CUSTOM_OPENAI) {
+            return when (provider) {
+                ProviderKind.GROQ -> "https://api.groq.com/openai/v1/chat/completions"
+                ProviderKind.GROK -> "https://api.x.ai/v1/chat/completions"
+                ProviderKind.OPENROUTER -> "https://openrouter.ai/api/v1/chat/completions"
+                ProviderKind.DEEPSEEK -> "https://api.deepseek.com/v1/chat/completions"
+                else -> "https://api.openai.com/v1/chat/completions"
+            }
+        }
+        val clean = customBaseUrl.trim().ifBlank { provider.defaultBaseUrl }.trimEnd('/')
+        require(clean.startsWith("http://") || clean.startsWith("https://")) {
+            "Custom API URL must start with https:// or http://"
+        }
+        return when {
+            clean.endsWith("/chat/completions") -> clean
+            Regex(".*/v\\d[^/]*(?:/openai)?$").matches(clean) || clean.endsWith("/openai") -> "$clean/chat/completions"
+            else -> "$clean/v1/chat/completions"
+        }
+    }
+
+    private fun resolveOpenAiModelsUrl(provider: ProviderKind, customBaseUrl: String): String {
+        if (provider != ProviderKind.CUSTOM_OPENAI) {
+            return "${provider.defaultBaseUrl.trimEnd('/')}/models"
+        }
+        val chatUrl = resolveOpenAiChatUrl(provider, customBaseUrl)
+        return chatUrl.removeSuffix("/chat/completions") + "/models"
+    }
+
+    private fun extractApiErrorMessage(raw: String): String {
+        if (raw.isBlank()) return "Empty response"
+        val parsed = runCatching {
+            val obj = JSONObject(raw)
+            obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: obj.optString("message").takeIf { it.isNotBlank() }
+                ?: obj.optString("error").takeIf { it.isNotBlank() }
+        }.getOrNull()
+        return (parsed ?: raw).replace("\n", " ").take(200)
     }
 
     private fun buildPlannerPrompt(

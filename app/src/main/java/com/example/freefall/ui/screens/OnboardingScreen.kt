@@ -74,6 +74,7 @@ fun OnboardingScreen(
     step: OnboardingStep,
     prefs: UserPreferences,
     accessibilityConnected: Boolean,
+    firebaseConfigured: Boolean,
     ttsSupportNote: String?,
     onSelectStep: (OnboardingStep) -> Unit,
     onSelectProvider: (ProviderKind) -> Unit,
@@ -166,14 +167,29 @@ fun OnboardingScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    val quickProviders = listOf(
-                        ProviderKind.GEMINI_AI,
-                        ProviderKind.LOCAL_HEURISTIC,
-                        ProviderKind.DEMO,
-                        ProviderKind.OPENAI,
-                        ProviderKind.ANTHROPIC,
-                        ProviderKind.OPENROUTER
-                    )
+                    val quickProviders = if (firebaseConfigured) {
+                        listOf(
+                            ProviderKind.GEMINI_AI,
+                            ProviderKind.GROQ,
+                            ProviderKind.GROK,
+                            ProviderKind.CUSTOM_OPENAI,
+                            ProviderKind.LOCAL_HEURISTIC,
+                            ProviderKind.DEMO,
+                            ProviderKind.OPENAI,
+                            ProviderKind.OPENROUTER
+                        )
+                    } else {
+                        listOf(
+                            ProviderKind.LOCAL_HEURISTIC,
+                            ProviderKind.GROQ,
+                            ProviderKind.GROK,
+                            ProviderKind.CUSTOM_OPENAI,
+                            ProviderKind.OPENAI,
+                            ProviderKind.ANTHROPIC,
+                            ProviderKind.OPENROUTER,
+                            ProviderKind.DEMO
+                        )
+                    }
                     quickProviders.forEach { provider ->
                         val selected = prefs.providerId == provider.id
                         Surface(
@@ -209,6 +225,18 @@ fun OnboardingScreen(
                                 }
                             }
                         }
+                    }
+                    val activeSelected = ProviderKind.entries.firstOrNull { it.id == prefs.providerId }
+                    if (activeSelected != null && (activeSelected.needsKey || activeSelected.needsBaseUrl)) {
+                        Text(
+                            text = if (s.isBengali) {
+                                "টিপস: সেটআপ শেষে Settings → AI মডেল ও ব্রেইন থেকে ${activeSelected.displayName}-এর API Key ও মডেল যাচাই করতে পারবেন।"
+                            } else {
+                                "Tip: You can enter & verify your ${activeSelected.displayName} API key and model in Settings → Models & Brain after setup."
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = FreefallColors.Sky
+                        )
                     }
 
                     Button(

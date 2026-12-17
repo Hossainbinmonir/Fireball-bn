@@ -16,6 +16,29 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+private const val PLACEHOLDER_PROJECT_ID = "freefall-ci-placeholder"
+private const val PLACEHOLDER_API_KEY_PREFIX = "AIzaSyCIBuildPlaceholder"
+
+@Volatile
+var hasInjectedAppCheckDebugToken: Boolean = false
+    private set
+
+fun isFirebaseAiConfigured(context: Context): Boolean {
+    return try {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val opts = FirebaseApp.getInstance().options
+        val projectId = opts.projectId.orEmpty()
+        val apiKey = opts.apiKey
+        projectId.isNotBlank() &&
+            projectId != PLACEHOLDER_PROJECT_ID &&
+            !apiKey.startsWith(PLACEHOLDER_API_KEY_PREFIX)
+    } catch (_: Exception) {
+        false
+    }
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
@@ -33,6 +56,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 prefs.edit()
                     .putString(DEBUG_SECRET_KEY, debugToken)
                     .commit()
+                hasInjectedAppCheckDebugToken = true
                 Log.d(TAG, "App Check debug secret configured successfully.")
             } else {
                 Log.w(TAG, "No debug token found in Intent extra.")

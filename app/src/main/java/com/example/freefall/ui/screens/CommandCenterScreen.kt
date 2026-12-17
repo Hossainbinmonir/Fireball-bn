@@ -103,6 +103,7 @@ fun CommandCenterScreen(
     onProceedConfirmNow: () -> Unit,
     onClearInk: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenModelSettings: () -> Unit,
     onSandboxSearch: (String) -> Unit,
     onSandboxNote: (String) -> Unit,
     onSandboxElementClick: (Int) -> Unit,
@@ -118,7 +119,7 @@ fun CommandCenterScreen(
     }
 
     val isBusy = buddyMood == BuddyMood.THINKING || buddyMood == BuddyMood.WORKING
-    val provider = ProviderKind.entries.firstOrNull { it.id == prefs.providerId } ?: ProviderKind.GEMINI_AI
+    val provider = ProviderKind.entries.firstOrNull { it.id == prefs.providerId } ?: ProviderKind.LOCAL_HEURISTIC
 
     Column(
         modifier = modifier
@@ -447,12 +448,24 @@ fun CommandCenterScreen(
                             .fillMaxWidth()
                             .testTag("planner_error_banner")
                     ) {
-                        Text(
-                            text = plannerState.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(14.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = plannerState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            TextButton(
+                                onClick = onOpenModelSettings,
+                                modifier = Modifier.testTag("error_open_settings_button")
+                            ) {
+                                Text(
+                                    text = if (s.isBengali) "AI মডেল / কাস্টম API সেটিংস খুলুন" else "Open AI Model / Custom API Settings"
+                                )
+                            }
+                        }
                     }
                 }
                 is PlannerUiState.Running -> Unit

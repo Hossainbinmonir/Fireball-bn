@@ -56,6 +56,7 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
 
     val accessibilityConnected: StateFlow<Boolean> = FreefallAccessibilityService.isConnected
     val activePackageName: StateFlow<String> = FreefallAccessibilityService.activePackageName
+    val firebaseConfigured: Boolean get() = storage.firebaseConfigured
 
     private val _onboardingStep = MutableStateFlow(OnboardingStep.AGENT)
     val onboardingStep: StateFlow<OnboardingStep> = _onboardingStep.asStateFlow()
@@ -163,9 +164,9 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { storage.setMode(mode) }
     }
 
-    fun setProvider(provider: ProviderKind, customModel: String? = null) {
+    fun setProvider(provider: ProviderKind, customModel: String? = null, customBaseUrl: String? = null) {
         _keyVerifyStatus.value = null
-        viewModelScope.launch { storage.setProvider(provider.id, customModel) }
+        viewModelScope.launch { storage.setProvider(provider.id, customModel, customBaseUrl) }
     }
 
     fun setOllamaUrl(url: String) {
@@ -174,14 +175,33 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
 
     fun getSavedKey(providerId: String): String = storage.getProviderApiKey(providerId)
 
-    fun saveAndVerifyProviderKey(provider: ProviderKind, rawKey: String, ollamaUrl: String) {
+    fun hasSavedKey(providerId: String): Boolean = storage.hasProviderApiKey(providerId)
+
+    fun getSavedModel(providerId: String): String = storage.getProviderModel(providerId)
+
+    fun getSavedBaseUrl(providerId: String): String = storage.getProviderBaseUrl(providerId)
+
+    fun saveAndVerifyProviderKey(
+        provider: ProviderKind,
+        rawKey: String,
+        customBaseUrl: String,
+        customModel: String,
+        ollamaUrl: String
+    ) {
         storage.setProviderApiKey(provider.id, rawKey)
-        if (provider == ProviderKind.OLLAMA) {
-            viewModelScope.launch { storage.setOllamaUrl(ollamaUrl) }
-        }
         viewModelScope.launch {
+            storage.setProvider(provider.id, customModel, customBaseUrl)
+            if (provider == ProviderKind.OLLAMA) {
+                storage.setOllamaUrl(ollamaUrl)
+            }
             _keyVerifyStatus.value = "Checking ${provider.displayName}…"
-            val res = aiRepo.checkProviderKey(provider, rawKey.trim(), ollamaUrl)
+            val res = aiRepo.checkProviderKey(
+                provider = provider,
+                apiKey = rawKey.trim(),
+                customBaseUrl = customBaseUrl,
+                ollamaUrl = ollamaUrl,
+                modelName = customModel
+            )
             _keyVerifyStatus.value = res.fold(
                 onSuccess = { it },
                 onFailure = { it.localizedMessage ?: "Verification failed." }
@@ -341,6 +361,7 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
                         appLabel = appLabel,
                         provider = provider,
                         customModel = prefs.customModelName,
+                        customBaseUrl = prefs.customBaseUrl,
                         ollamaUrl = prefs.ollamaUrl,
                         responseLanguage = prefs.uiLanguage
                     ) { partial ->
@@ -376,6 +397,7 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
                             appLabel = appLabel,
                             provider = provider,
                             customModel = prefs.customModelName,
+                            customBaseUrl = prefs.customBaseUrl,
                             ollamaUrl = prefs.ollamaUrl,
                             memoryFacts = prefs.memoryFacts,
                             appNotes = prefs.appNotes,

@@ -1,5 +1,6 @@
 package com.example.freefall.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -18,6 +19,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -45,6 +48,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.freefall.core.LocalStrings
 import com.example.freefall.core.ProviderKind
@@ -57,11 +61,15 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     prefs: UserPreferences,
     accessibilityConnected: Boolean,
+    firebaseConfigured: Boolean,
     keyVerifyStatus: String?,
     ttsSupportNote: String?,
     getSavedKey: (String) -> String,
-    onSelectProvider: (ProviderKind, String?) -> Unit,
-    onSaveAndVerifyKey: (ProviderKind, String, String) -> Unit,
+    hasSavedKey: (String) -> Boolean,
+    getSavedModel: (String) -> String,
+    getSavedBaseUrl: (String) -> String,
+    onSelectProvider: (ProviderKind, String?, String?) -> Unit,
+    onSaveAndVerifyKey: (ProviderKind, String, String, String, String) -> Unit,
     onSafetyChange: (Int, Boolean) -> Unit,
     onVoiceChange: (Boolean, Boolean, String) -> Unit,
     onUiLanguageChange: (String) -> Unit,
@@ -75,9 +83,15 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
-    val activeProvider = ProviderKind.entries.firstOrNull { it.id == prefs.providerId } ?: ProviderKind.GEMINI_AI
+    val activeProvider = ProviderKind.entries.firstOrNull { it.id == prefs.providerId } ?: ProviderKind.LOCAL_HEURISTIC
     var apiKeyDraft by remember(activeProvider.id) { mutableStateOf(getSavedKey(activeProvider.id)) }
-    var customModelDraft by remember(prefs.customModelName) { mutableStateOf(prefs.customModelName) }
+    var showApiKey by remember(activeProvider.id) { mutableStateOf(false) }
+    var customModelDraft by remember(activeProvider.id, prefs.customModelName) {
+        mutableStateOf(getSavedModel(activeProvider.id).ifBlank { prefs.customModelName })
+    }
+    var customUrlDraft by remember(activeProvider.id, prefs.customBaseUrl) {
+        mutableStateOf(getSavedBaseUrl(activeProvider.id).ifBlank { activeProvider.defaultBaseUrl })
+    }
     var ollamaDraft by remember(prefs.ollamaUrl) { mutableStateOf(prefs.ollamaUrl) }
     var noteAppDraft by remember { mutableStateOf("") }
     var noteBodyDraft by remember { mutableStateOf("") }
@@ -136,17 +150,39 @@ fun SettingsScreen(
             SettingsSection(s.settingsModels) {
                 ProviderKind.entries.forEach { provider ->
                     val selected = prefs.providerId == provider.id
+                    val savedKeyExists = hasSavedKey(provider.id)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectProvider(provider, null, null) }
+                            .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
                             selected = selected,
-                            onClick = { onSelectProvider(provider, null) }
+                            onClick = { onSelectProvider(provider, null, null) }
                         )
                         Spacer(Modifier.width(6.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(provider.displayName, style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(provider.displayName, style = MaterialTheme.typography.titleMedium)
+                                if (savedKeyExists) {
+                                    Text(
+                                        text = if (s.isBengali) "Key সেভড" else "Key saved",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = FreefallColors.Landed
+                                    )
+                                } else if (provider == ProviderKind.GEMINI_AI && !firebaseConfigured) {
+                                    Text(
+                                        text = if (s.isBengali) "CI টোকেন নেই" else "No CI token",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = FreefallColors.Hold
+                                    )
+                                }
+                            }
                             Text(
                                 "${provider.defaultModel} · ${provider.summary}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -156,8 +192,61 @@ fun SettingsScreen(
                     }
                 }
 
-                if (activeProvider.needsKey || activeProvider == ProviderKind.OLLAMA) {
-                    if (activeProvider == ProviderKind.OLLAMA) {
+                if (activeProvider == ProviderKind.GEMINI_AI && !firebaseConfigured) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (s.isBengali) {
+                                "এই APK-তে Firebase প্রজেক্ট কনফিগ নেই, তাই Gemini নিলে Invalid Token আসতে পারে। Groq, Grok, Custom AI API অথবা Local Heuristic বেছে নিন।"
+                            } else {
+                                "This APK does not include Firebase project config, so Gemini may hit Invalid Token. Choose Groq, Grok, Custom AI API, or Local Heuristic."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                if (activeProvider.needsKey || activeProvider.needsBaseUrl) {
+                    if (activeProvider == ProviderKind.CUSTOM_OPENAI) {
+                        Text(
+                            text = if (s.isBengali) "দ্রুত প্রিসেট (Custom API):" else "Quick endpoint presets:",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                Triple("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+                                Triple("Grok (xAI)", "https://api.x.ai/v1", "grok-3-mini"),
+                                Triple("Together", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+                                Triple("Mistral", "https://api.mistral.ai/v1", "mistral-small-latest"),
+                                Triple("Gemini REST", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+                                Triple("Local", "http://127.0.0.1:1234/v1", "local-model")
+                            ).forEach { (label, url, model) ->
+                                FilterChip(
+                                    selected = customUrlDraft.trim().equals(url, ignoreCase = true),
+                                    onClick = {
+                                        customUrlDraft = url
+                                        customModelDraft = model
+                                    },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = customUrlDraft,
+                            onValueChange = { customUrlDraft = it },
+                            label = { Text(if (s.isBengali) "কাস্টম API Base URL" else "Custom API Base URL") },
+                            placeholder = { Text("https://api.groq.com/openai/v1") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("custom_api_url_field")
+                        )
+                    } else if (activeProvider == ProviderKind.OLLAMA) {
                         OutlinedTextField(
                             value = ollamaDraft,
                             onValueChange = { ollamaDraft = it },
@@ -165,34 +254,72 @@ fun SettingsScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                    } else {
+                    }
+
+                    if (activeProvider != ProviderKind.OLLAMA) {
+                        val keyLabel = if (activeProvider == ProviderKind.CUSTOM_OPENAI) {
+                            "${activeProvider.displayName} API Key (optional for local)"
+                        } else {
+                            "${activeProvider.displayName} API Key (stored locally)"
+                        }
                         OutlinedTextField(
                             value = apiKeyDraft,
                             onValueChange = { apiKeyDraft = it },
-                            label = { Text("${activeProvider.displayName} API Key (stored locally)") },
-                            visualTransformation = PasswordVisualTransformation(),
+                            label = { Text(keyLabel) },
+                            visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showApiKey = !showApiKey }) {
+                                    Icon(
+                                        imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (showApiKey) "Hide API key" else "Show API key"
+                                    )
+                                }
+                            },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("provider_api_key_field")
                         )
                     }
 
                     OutlinedTextField(
                         value = customModelDraft,
                         onValueChange = { customModelDraft = it },
-                        label = { Text("Custom model ID (optional)") },
+                        label = { Text(if (s.isBengali) "মডেল আইডি (ঐচ্ছিক)" else "Model ID (optional)") },
                         placeholder = { Text(activeProvider.defaultModel) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_model_id_field")
                     )
+
+                    if (activeProvider.presetModels.size > 1) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            activeProvider.presetModels.forEach { preset ->
+                                FilterChip(
+                                    selected = customModelDraft.trim() == preset,
+                                    onClick = { customModelDraft = preset },
+                                    label = { Text(preset) }
+                                )
+                            }
+                        }
+                    }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
-                                onSelectProvider(activeProvider, customModelDraft)
-                                onSaveAndVerifyKey(activeProvider, apiKeyDraft, ollamaDraft)
+                                onSaveAndVerifyKey(
+                                    activeProvider,
+                                    apiKeyDraft,
+                                    customUrlDraft,
+                                    customModelDraft,
+                                    ollamaDraft
+                                )
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = FreefallColors.Canopy),
-                            modifier = Modifier.height(48.dp)
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("save_verify_key_button")
                         ) {
                             Text(s.saveVerify, color = Color.White)
                         }
