@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ফ্রিফল</string>
+    <string name="accessibility_service_label">ফ্রিফল কন্ট্রোল</string>
+    <string name="accessibility_service_description">আপনার হয়ে নেভিগেট, ট্যাপ, টাইপ ও স্ক্রল করতে ফ্রিফলকে স্ক্রিনের বাটন ও ফিল্ড দেখার অনুমতি দেয় (পাসওয়ার্ড ফিল্ড বাদে)।</string>
+</resources>

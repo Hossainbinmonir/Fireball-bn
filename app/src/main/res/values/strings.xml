@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Freefall</string>
+    <string name="accessibility_service_label">Freefall Control</string>
+    <string name="accessibility_service_description">Lets Freefall inspect on-screen buttons and text fields (excluding password fields) to navigate, click, type, and scroll on your behalf.</string>
+
+    <string name="nav_command">Command</string>
+    <string name="nav_sandbox">Sandbox</string>
+    <string name="nav_history">History</string>
+    <string name="nav_settings">Settings</string>
+
+    <string name="command_placeholder">Tell Freefall what to do…</string>
+    <string name="ask_placeholder">Ask about what is on screen…</string>
+    <string name="live_label">Live</string>
+    <string name="run_label">Run</string>
+    <string name="ask_label">Ask</string>
+    <string name="stop_label">Stop</string>
+    <string name="cancel_label">Cancel</string>
+    <string name="proceed_now_label">Now</string>
+
+    <string name="mode_dry_run">Dry-run</string>
+    <string name="mode_background">Background</string>
+    <string name="mode_drive">Drive</string>
+    <string name="mode_guide">Guide</string>
+
+    <string name="onboarding_skip">Skip setup</string>
+    <string name="onboarding_continue">Continue</string>
+    <string name="onboarding_back">Back</string>
+    <string name="onboarding_finish">Open Freefall</string>
+
+    <string name="disclosure_title">Before Freefall sees your screen</string>
+    <string name="disclosure_agree">I understand &amp; agree</string>
+    <string name="disclosure_preview">See it work first (offline)</string>
+
+    <string name="voice_mic_permission_rationale">Microphone access lets you dictate commands hands-free using on-device speech recognition.</string>
+</resources>
