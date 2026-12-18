@@ -31,7 +31,13 @@ import com.example.freefall.core.TaskRecord
 import com.example.freefall.data.AiPlannerRepository
 import com.example.freefall.data.FreefallStorage
 import com.example.freefall.data.UserPreferences
+import com.example.freefall.MainActivity
 import com.example.freefall.service.FreefallAccessibilityService
+import com.example.freefall.service.ListenResult
+import com.example.freefall.service.LiveBubbleBus
+import com.example.freefall.service.LiveBubblePhase
+import com.example.freefall.service.LiveBubbleState
+import com.example.freefall.service.LiveVoiceForegroundService
 import com.example.freefall.service.VoiceController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -41,8 +47,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -97,6 +105,8 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
     private val _isLiveActive = MutableStateFlow(false)
     val isLiveActive: StateFlow<Boolean> = _isLiveActive.asStateFlow()
 
+    val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
+
     private val _targetSandboxOnly = MutableStateFlow(true)
     val targetSandboxOnly: StateFlow<Boolean> = _targetSandboxOnly.asStateFlow()
 
@@ -104,12 +114,78 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
     val keyVerifyStatus: StateFlow<String?> = _keyVerifyStatus.asStateFlow()
 
     private var activeTaskJob: Job? = null
+    private var liveLoopJob: Job? = null
     private var confirmDeferred: CompletableDeferred<Boolean>? = null
+    private var liveResumeDeferred: CompletableDeferred<Unit>? = null
+    private val _livePaused = MutableStateFlow(false)
+    private val _liveDetailText = MutableStateFlow("")
+    private val liveConversation = ArrayDeque<Pair<String, String>>()
 
     init {
         voiceController.initTts(preferences.value.voiceLanguageTag)
         viewModelScope.launch {
             _history.value = storage.loadHistory()
+        }
+        LiveBubbleBus.onStopLive = {
+            viewModelScope.launch { toggleLiveMode(false) }
+        }
+        LiveBubbleBus.onBubblePrimaryAction = {
+            viewModelScope.launch { handleBubblePrimaryAction() }
+        }
+        LiveBubbleBus.onOpenApp = {
+            bringAppToForeground()
+        }
+        viewModelScope.launch {
+            combine(
+                _isLiveActive,
+                isSpeaking,
+                voiceController.isListening,
+                _buddyMood,
+                _livePaused
+            ) { live, speaking, listening, mood, paused ->
+                Pair(live, Triple(speaking, listening, mood to paused))
+            }.combine(
+                combine(voiceController.partialTranscript, _liveDetailText) { p, d -> p to d }
+            ) { outer, texts ->
+                Triple(outer.first, outer.second, texts)
+            }.collect { (live, stateTuple, texts) ->
+                if (!live) {
+                    LiveBubbleBus.hide()
+                    return@collect
+                }
+                val (speaking, listening, moodAndPaused) = stateTuple
+                val (mood, paused) = moodAndPaused
+                val (partial, detail) = texts
+                val s = strings()
+                val phase = when {
+                    paused -> LiveBubblePhase.PAUSED
+                    speaking -> LiveBubblePhase.SPEAKING
+                    listening -> LiveBubblePhase.LISTENING
+                    mood == BuddyMood.THINKING -> LiveBubblePhase.THINKING
+                    mood == BuddyMood.WORKING -> LiveBubblePhase.WORKING
+                    mood == BuddyMood.ERROR -> LiveBubblePhase.ERROR
+                    else -> LiveBubblePhase.LISTENING
+                }
+                val badge = when (phase) {
+                    LiveBubblePhase.LISTENING -> s.listening
+                    LiveBubblePhase.SPEAKING -> if (s.isBengali) "বলছি…" else "Speaking…"
+                    LiveBubblePhase.THINKING -> s.thinking
+                    LiveBubblePhase.WORKING -> if (s.isBengali) "কাজ করছি" else "Acting"
+                    LiveBubblePhase.PAUSED -> if (s.isBengali) "বিরতি" else "Paused"
+                    LiveBubblePhase.ERROR -> "Error"
+                    LiveBubblePhase.HIDDEN -> ""
+                }
+                val preview = partial.ifBlank { detail }
+                LiveBubbleBus.update {
+                    LiveBubbleState(
+                        visible = true,
+                        phase = phase,
+                        statusLabel = badge,
+                        detailText = preview,
+                        isBengali = s.isBengali
+                    )
+                }
+            }
         }
     }
 
@@ -125,15 +201,213 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
         _targetSandboxOnly.value = sandboxOnly
     }
 
+    fun onAppResumed() {
+        if (_livePaused.value && _isLiveActive.value) {
+            resumeLiveFromPause()
+        }
+        if (_isLiveActive.value) {
+            LiveVoiceForegroundService.refreshOverlay(getApplication())
+        }
+    }
+
+    private fun handleBubblePrimaryAction() {
+        if (!_isLiveActive.value) return
+        if (_livePaused.value) {
+            resumeLiveFromPause()
+            return
+        }
+        if (isSpeaking.value) {
+            voiceController.stopSpeaking()
+        }
+    }
+
+    private fun resumeLiveFromPause() {
+        _livePaused.value = false
+        liveResumeDeferred?.complete(Unit)
+        liveResumeDeferred = null
+    }
+
+    private fun bringAppToForeground() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        runCatching { ctx.startActivity(intent) }
+    }
+
     fun toggleLiveMode(enabled: Boolean) {
-        _isLiveActive.value = enabled
         if (!enabled) {
+            _isLiveActive.value = false
+            _livePaused.value = false
+            _liveDetailText.value = ""
+            liveResumeDeferred?.cancel()
+            liveResumeDeferred = null
+            liveLoopJob?.cancel()
+            liveLoopJob = null
+            activeTaskJob?.cancel()
+            activeTaskJob = null
             voiceController.stopListening()
-            if (_buddyMood.value == BuddyMood.LISTENING) {
+            voiceController.stopSpeaking()
+            LiveBubbleBus.hide()
+            LiveVoiceForegroundService.stop(getApplication())
+            if (_buddyMood.value == BuddyMood.LISTENING || _buddyMood.value == BuddyMood.WORKING) {
                 _buddyMood.value = BuddyMood.IDLE
                 _buddyLabel.value = strings().ready
             }
+            return
         }
+
+        val prefs = preferences.value
+        val s = strings()
+        if (!prefs.disclosureAccepted) {
+            _isLiveActive.value = false
+            _plannerState.value = PlannerUiState.Error(
+                if (s.isBengali) "লাইভ ভয়েস চালু করার আগে স্ক্রিন ডিসক্লোজার অনুমতি দিন।"
+                else "Please accept the screen disclosure before starting Live Voice."
+            )
+            _buddyMood.value = BuddyMood.ERROR
+            _buddyLabel.value = s.consentNeeded
+            return
+        }
+
+        if (_isLiveActive.value && liveLoopJob?.isActive == true) return
+        voiceController.initTts(prefs.voiceLanguageTag)
+        voiceController.clearVoiceError()
+        _livePaused.value = false
+        _isLiveActive.value = true
+        _liveDetailText.value = if (s.isBengali) "স্কাইডাইভ লাইভ চালু হচ্ছে…" else "Starting Skydive Live…"
+        LiveVoiceForegroundService.start(getApplication())
+        liveLoopJob = viewModelScope.launch {
+            runLiveVoiceLoop()
+        }
+    }
+
+    private suspend fun runLiveVoiceLoop() {
+        val s = strings()
+        val greeting = if (s.isBengali) {
+            "হ্যালো! আমি প্রস্তুত আছি—বলুন কোথায় যাব বা কী করতে হবে?"
+        } else {
+            "Hey, I'm listening. Where should we go or what should I do?"
+        }
+        _buddyMood.value = BuddyMood.WORKING
+        _buddyLabel.value = s.liveHudTitle
+        _liveDetailText.value = greeting
+        voiceController.speakAndWait(greeting)
+
+        var consecutiveSilence = 0
+        while (viewModelScope.coroutineContext.isActive && _isLiveActive.value) {
+            val currentStrings = strings()
+            val prefs = preferences.value
+            _livePaused.value = false
+            _buddyMood.value = BuddyMood.LISTENING
+            _buddyLabel.value = currentStrings.listening
+
+            when (val result = voiceController.listenOnce(prefs.voiceLanguageTag)) {
+                is ListenResult.Transcript -> {
+                    if (!_isLiveActive.value) break
+                    consecutiveSilence = 0
+                    val heard = result.text.trim()
+                    _liveDetailText.value = heard
+                    if (isLiveStopPhrase(heard)) {
+                        val bye = if (currentStrings.isBengali) "লাইভ বন্ধ করা হয়েছে।" else "Live mode stopped."
+                        _liveDetailText.value = bye
+                        voiceController.speakAndWait(bye)
+                        toggleLiveMode(false)
+                        break
+                    }
+                    _commandInput.value = heard
+                    val spokenReply = executeCommandInternal(
+                        prompt = heard,
+                        askMode = _isAskMode.value,
+                        forceMode = null,
+                        forceProvider = null,
+                        bypassDisclosureForPreview = false,
+                        isLiveTurn = true
+                    )
+                    if (!spokenReply.isNullOrBlank()) {
+                        _liveDetailText.value = spokenReply
+                        liveConversation.addLast(heard to spokenReply.take(180))
+                        while (liveConversation.size > 4) liveConversation.removeFirst()
+                    }
+                    delay(320L)
+                }
+                is ListenResult.TransientSilence -> {
+                    if (!_isLiveActive.value) break
+                    consecutiveSilence++
+                    if (consecutiveSilence >= 4) {
+                        val pauseMsg = if (currentStrings.isBengali) {
+                            "সাড়া পাওয়া যায়নি — আবার বলতে বাবলে ট্যাপ করুন।"
+                        } else {
+                            "No speech detected — tap the bubble to speak."
+                        }
+                        _liveDetailText.value = pauseMsg
+                        voiceController.speakAndWait(pauseMsg)
+                        awaitBubbleResumeOrStop()
+                        consecutiveSilence = 0
+                    } else {
+                        delay(450L)
+                    }
+                }
+                is ListenResult.FatalError -> {
+                    val err = result.message
+                    val missingPermission = err.contains("পারমিশন") || err.contains("পাওয়া যায়নি")
+                    if (missingPermission) {
+                        toggleLiveMode(false)
+                        break
+                    } else {
+                        // Likely OEM background microphone restriction: pause bubble with tap-to-resume instead of vanishing
+                        _liveDetailText.value = if (currentStrings.isBengali) {
+                            "ব্যাকগ্রাউন্ড মাইক্রোফোন সীমাবদ্ধ — বলতে \"কথা বলুন\" বাটনে চাপুন।"
+                        } else {
+                            "Background mic paused by Android — tap Speak on bubble."
+                        }
+                        awaitBubbleResumeOrStop()
+                    }
+                }
+                ListenResult.Cancelled -> {
+                    if (!_isLiveActive.value) break
+                    delay(250L)
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitBubbleResumeOrStop() {
+        _livePaused.value = true
+        _buddyMood.value = BuddyMood.IDLE
+        _buddyLabel.value = if (strings().isBengali) "বিরতি" else "Paused"
+        val wait = CompletableDeferred<Unit>()
+        liveResumeDeferred = wait
+        try {
+            wait.await()
+        } finally {
+            liveResumeDeferred = null
+            _livePaused.value = false
+        }
+    }
+
+    private fun isLiveStopPhrase(text: String): Boolean {
+        val norm = text.trim().lowercase()
+        val exactMatches = setOf(
+            "থামো",
+            "স্টপ",
+            "লাইভ বন্ধ",
+            "লাইভ বন্ধ করো",
+            "বন্ধ করো",
+            "চুপ করো",
+            "বিদায়",
+            "বিদায়",
+            "stop",
+            "stop live",
+            "stop listening",
+            "exit live",
+            "turn off live",
+            "bye"
+        )
+        return norm in exactMatches ||
+            norm.startsWith("লাইভ বন্ধ") ||
+            norm.startsWith("stop live") ||
+            norm.startsWith("turn off live")
     }
 
     fun setOnboardingStep(step: OnboardingStep) {
@@ -258,6 +532,7 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
         _confirmPrompt.value = null
         activeTaskJob?.cancel()
         activeTaskJob = null
+        voiceController.stopSpeaking()
         _buddyMood.value = BuddyMood.IDLE
         _buddyLabel.value = strings().stopped
         _plannerState.value = PlannerUiState.Idle
@@ -325,203 +600,276 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
 
         activeTaskJob?.cancel()
         activeTaskJob = viewModelScope.launch {
-            val startedMs = System.currentTimeMillis()
-            val mode = forceMode ?: prefs.mode
-            val provider = forceProvider ?: ProviderKind.entries.firstOrNull { it.id == prefs.providerId }
-                ?: ProviderKind.GEMINI_AI
-            _activeSteps.value = emptyList()
-            _drawAnnotations.value = emptyList()
+            executeCommandInternal(
+                prompt = prompt,
+                askMode = askMode,
+                forceMode = forceMode,
+                forceProvider = forceProvider,
+                bypassDisclosureForPreview = bypassDisclosureForPreview,
+                isLiveTurn = false
+            )
+        }
+    }
 
-            val stepsLog = mutableListOf<HistoryStep>()
-            var seeMs = 0L
-            var sendMs = 0L
-            var thinkMs = 0L
-            var actMs = 0L
-            var waitedMs = 0L
-            var usedModel = provider.defaultModel
-            var routeLabel = if (askMode) "Ask" else provider.displayName
-            var outcome = "Landed"
-            var answerText = ""
+    private suspend fun executeCommandInternal(
+        prompt: String,
+        askMode: Boolean,
+        forceMode: RunMode?,
+        forceProvider: ProviderKind?,
+        bypassDisclosureForPreview: Boolean,
+        isLiveTurn: Boolean
+    ): String? {
+        val prefs = preferences.value
+        val s = strings()
+        if (!prefs.disclosureAccepted && !bypassDisclosureForPreview) {
+            return null
+        }
 
-            try {
-                // Clock 1: SEE
-                val seeStart = System.currentTimeMillis()
-                val (appLabel, elements) = captureActiveElements()
-                seeMs = System.currentTimeMillis() - seeStart
+        val startedMs = System.currentTimeMillis()
+        val mode = forceMode ?: prefs.mode
+        val provider = forceProvider ?: ProviderKind.entries.firstOrNull { it.id == prefs.providerId }
+            ?: ProviderKind.GEMINI_AI
+        _activeSteps.value = emptyList()
+        _drawAnnotations.value = emptyList()
 
-                if (askMode) {
+        val stepsLog = mutableListOf<HistoryStep>()
+        var seeMs = 0L
+        var sendMs = 0L
+        var thinkMs = 0L
+        var actMs = 0L
+        var waitedMs = 0L
+        var usedModel = provider.defaultModel
+        var routeLabel = if (askMode) "Ask" else provider.displayName
+        var outcome = "Landed"
+        var answerText = ""
+        var spokenSummary: String? = null
+
+        try {
+            // Clock 1: SEE
+            val seeStart = System.currentTimeMillis()
+            val (appLabel, elements) = captureActiveElements()
+            seeMs = System.currentTimeMillis() - seeStart
+
+            if (askMode) {
+                _buddyMood.value = BuddyMood.THINKING
+                _buddyLabel.value = s.reading
+                _plannerState.value = PlannerUiState.Loading
+
+                val thinkStart = System.currentTimeMillis()
+                val (answer, modelUsed) = aiRepo.askAboutScreen(
+                    question = prompt,
+                    elements = elements,
+                    appLabel = appLabel,
+                    provider = provider,
+                    customModel = prefs.customModelName,
+                    customBaseUrl = prefs.customBaseUrl,
+                    ollamaUrl = prefs.ollamaUrl,
+                    responseLanguage = prefs.uiLanguage,
+                    recentConversation = if (isLiveTurn) liveConversation.toList() else emptyList(),
+                    isLiveConversation = isLiveTurn
+                ) { partial ->
+                    _plannerState.value = PlannerUiState.Streaming(partial)
+                }
+                thinkMs = System.currentTimeMillis() - thinkStart
+                usedModel = modelUsed
+                answerText = answer
+                spokenSummary = answer
+                _plannerState.value = PlannerUiState.Success(answer)
+                _buddyMood.value = BuddyMood.DONE
+                _buddyLabel.value = s.answered
+                if (isLiveTurn) {
+                    voiceController.speakAndWait(answer)
+                } else if (prefs.spokenRepliesEnabled) {
+                    voiceController.speak(answer)
+                }
+                stepsLog += HistoryStep("ask \"$prompt\"", s.answered, answer.take(120), thinkMs)
+            } else {
+                // Instant ~1ms path check
+                val instant = InstantCommandMatcher.match(prompt, elements)
+                val commands: List<ActionCommand> = if (instant != null) {
+                    routeLabel = "Instant (~1 ms)"
+                    usedModel = "instant-matcher"
+                    _buddyMood.value = BuddyMood.WORKING
+                    _buddyLabel.value = instant.description
+                    instant.commands
+                } else {
                     _buddyMood.value = BuddyMood.THINKING
-                    _buddyLabel.value = s.reading
+                    _buddyLabel.value = s.thinking
                     _plannerState.value = PlannerUiState.Loading
 
-                    val thinkStart = System.currentTimeMillis()
-                    val (answer, modelUsed) = aiRepo.askAboutScreen(
-                        question = prompt,
+                    val sendStart = System.currentTimeMillis()
+                    val plan = aiRepo.planActions(
+                        goal = prompt,
+                        mode = mode,
                         elements = elements,
                         appLabel = appLabel,
                         provider = provider,
                         customModel = prefs.customModelName,
                         customBaseUrl = prefs.customBaseUrl,
                         ollamaUrl = prefs.ollamaUrl,
-                        responseLanguage = prefs.uiLanguage
+                        memoryFacts = prefs.memoryFacts,
+                        appNotes = prefs.appNotes,
+                        responseLanguage = prefs.uiLanguage,
+                        recentConversation = if (isLiveTurn) liveConversation.toList() else emptyList(),
+                        isLiveConversation = isLiveTurn
                     ) { partial ->
                         _plannerState.value = PlannerUiState.Streaming(partial)
                     }
-                    thinkMs = System.currentTimeMillis() - thinkStart
-                    usedModel = modelUsed
-                    answerText = answer
-                    _plannerState.value = PlannerUiState.Success(answer)
-                    _buddyMood.value = BuddyMood.DONE
-                    _buddyLabel.value = s.answered
-                    if (prefs.spokenRepliesEnabled) voiceController.speak(answer)
-                    stepsLog += HistoryStep("ask \"$prompt\"", s.answered, answer.take(120), thinkMs)
-                } else {
-                    // Instant ~1ms path check
-                    val instant = InstantCommandMatcher.match(prompt, elements)
-                    val commands: List<ActionCommand> = if (instant != null) {
-                        routeLabel = "Instant (~1 ms)"
-                        usedModel = "instant-matcher"
-                        _buddyMood.value = BuddyMood.WORKING
-                        _buddyLabel.value = instant.description
-                        instant.commands
-                    } else {
-                        _buddyMood.value = BuddyMood.THINKING
-                        _buddyLabel.value = s.thinking
-                        _plannerState.value = PlannerUiState.Loading
+                    val elapsedPlan = System.currentTimeMillis() - sendStart
+                    sendMs = (elapsedPlan * 0.25).toLong()
+                    thinkMs = elapsedPlan - sendMs
+                    usedModel = plan.usedModel
+                    answerText = plan.rawTranscript
+                    plan.commands
+                }
 
-                        val sendStart = System.currentTimeMillis()
-                        val plan = aiRepo.planActions(
-                            goal = prompt,
-                            mode = mode,
-                            elements = elements,
-                            appLabel = appLabel,
-                            provider = provider,
-                            customModel = prefs.customModelName,
-                            customBaseUrl = prefs.customBaseUrl,
-                            ollamaUrl = prefs.ollamaUrl,
-                            memoryFacts = prefs.memoryFacts,
-                            appNotes = prefs.appNotes,
-                            responseLanguage = prefs.uiLanguage
-                        ) { partial ->
-                            _plannerState.value = PlannerUiState.Streaming(partial)
-                        }
-                        val elapsedPlan = System.currentTimeMillis() - sendStart
-                        sendMs = (elapsedPlan * 0.25).toLong()
-                        thinkMs = elapsedPlan - sendMs
-                        usedModel = plan.usedModel
-                        answerText = plan.rawTranscript
-                        plan.commands
+                if (commands.isEmpty()) {
+                    outcome = "Error"
+                    _buddyMood.value = BuddyMood.ERROR
+                    _buddyLabel.value = "No actions"
+                    val noActMsg = if (s.isBengali) {
+                        "এই নির্দেশের জন্য কোনো কাজ নির্ধারণ করা যায়নি।"
+                    } else {
+                        "Planner returned no runnable commands. Output: ${answerText.take(160)}"
                     }
-
-                    if (commands.isEmpty()) {
-                        outcome = "Error"
-                        _buddyMood.value = BuddyMood.ERROR
-                        _buddyLabel.value = "No actions"
-                        _plannerState.value = PlannerUiState.Error(
-                            "Planner returned no runnable commands. Output: ${answerText.take(160)}"
+                    _plannerState.value = PlannerUiState.Error(noActMsg)
+                    if (isLiveTurn) voiceController.speakAndWait(noActMsg)
+                } else {
+                    _buddyMood.value = BuddyMood.WORKING
+                    var spokeViaSay = false
+                    var lastSayText: String? = null
+                    for (cmd in commands) {
+                        val verdict = SafetyGate.evaluate(
+                            command = cmd,
+                            elements = elements,
+                            confirmDelaySeconds = prefs.confirmDelaySeconds,
+                            confirmEveryAction = prefs.confirmEveryAction
                         )
-                    } else {
-                        _buddyMood.value = BuddyMood.WORKING
-                        for (cmd in commands) {
-                            val verdict = SafetyGate.evaluate(
-                                command = cmd,
-                                elements = elements,
-                                confirmDelaySeconds = prefs.confirmDelaySeconds,
-                                confirmEveryAction = prefs.confirmEveryAction
-                            )
 
-                            when (verdict) {
-                                is SafetyVerdict.Deny -> {
-                                    outcome = "Cutaway"
-                                    val step = HistoryStep(cmd.raw, "Blocked", verdict.reason, blockedBySafety = true)
+                        when (verdict) {
+                            is SafetyVerdict.Deny -> {
+                                outcome = "Cutaway"
+                                val step = HistoryStep(cmd.raw, "Blocked", verdict.reason, blockedBySafety = true)
+                                stepsLog += step
+                                _activeSteps.value = stepsLog.toList()
+                                _buddyMood.value = BuddyMood.ERROR
+                                _buddyLabel.value = "Cutaway"
+                                _plannerState.value = PlannerUiState.Error(verdict.reason)
+                                if (isLiveTurn) voiceController.speakAndWait(verdict.reason)
+                                break
+                            }
+                            is SafetyVerdict.Confirm -> {
+                                val waitStart = System.currentTimeMillis()
+                                val approved = awaitConfirmation(cmd, verdict.reason, verdict.countdownSeconds)
+                                waitedMs += System.currentTimeMillis() - waitStart
+                                if (!approved) {
+                                    outcome = "Cancelled"
+                                    val step = HistoryStep(cmd.raw, "Cancelled", verdict.reason, confirmed = false)
                                     stepsLog += step
                                     _activeSteps.value = stepsLog.toList()
-                                    _buddyMood.value = BuddyMood.ERROR
-                                    _buddyLabel.value = "Cutaway"
-                                    _plannerState.value = PlannerUiState.Error(verdict.reason)
+                                    _buddyMood.value = BuddyMood.IDLE
+                                    _buddyLabel.value = "Cancelled"
+                                    _plannerState.value = PlannerUiState.Idle
+                                    if (isLiveTurn) {
+                                        voiceController.speakAndWait(
+                                            if (s.isBengali) "কাজটি বাতিল করা হয়েছে।" else "Action cancelled."
+                                        )
+                                    }
                                     break
                                 }
-                                is SafetyVerdict.Confirm -> {
-                                    val waitStart = System.currentTimeMillis()
-                                    val approved = awaitConfirmation(cmd, verdict.reason, verdict.countdownSeconds)
-                                    waitedMs += System.currentTimeMillis() - waitStart
-                                    if (!approved) {
-                                        outcome = "Cancelled"
-                                        val step = HistoryStep(cmd.raw, "Cancelled", verdict.reason, confirmed = false)
-                                        stepsLog += step
-                                        _activeSteps.value = stepsLog.toList()
-                                        _buddyMood.value = BuddyMood.IDLE
-                                        _buddyLabel.value = "Cancelled"
-                                        _plannerState.value = PlannerUiState.Idle
-                                        break
-                                    }
-                                    val execStart = System.currentTimeMillis()
-                                    val execMsg = executeSingleCommand(cmd, mode, elements, confirmed = true)
-                                    val stepMs = System.currentTimeMillis() - execStart
-                                    actMs += stepMs
-                                    stepsLog += HistoryStep(cmd.raw, "Confirmed", execMsg, stepMs, confirmed = true)
-                                    _activeSteps.value = stepsLog.toList()
+                                val execStart = System.currentTimeMillis()
+                                val execMsg = executeSingleCommand(cmd, mode, elements, confirmed = true, isLiveTurn = isLiveTurn)
+                                if (cmd is ActionCommand.Say) {
+                                    spokeViaSay = true
+                                    lastSayText = cmd.message
                                 }
-                                SafetyVerdict.Allow -> {
-                                    val execStart = System.currentTimeMillis()
-                                    val execMsg = executeSingleCommand(cmd, mode, elements, confirmed = false)
-                                    val stepMs = System.currentTimeMillis() - execStart
-                                    actMs += stepMs
-                                    stepsLog += HistoryStep(cmd.raw, if (mode == RunMode.DRY_RUN) "Dry-run" else "Done", execMsg, stepMs)
-                                    _activeSteps.value = stepsLog.toList()
-                                }
+                                val stepMs = System.currentTimeMillis() - execStart
+                                actMs += stepMs
+                                stepsLog += HistoryStep(cmd.raw, "Confirmed", execMsg, stepMs, confirmed = true)
+                                _activeSteps.value = stepsLog.toList()
                             }
-                            delay(140)
+                            SafetyVerdict.Allow -> {
+                                val execStart = System.currentTimeMillis()
+                                val execMsg = executeSingleCommand(cmd, mode, elements, confirmed = false, isLiveTurn = isLiveTurn)
+                                if (cmd is ActionCommand.Say) {
+                                    spokeViaSay = true
+                                    lastSayText = cmd.message
+                                }
+                                val stepMs = System.currentTimeMillis() - execStart
+                                actMs += stepMs
+                                stepsLog += HistoryStep(cmd.raw, if (mode == RunMode.DRY_RUN) "Dry-run" else "Done", execMsg, stepMs)
+                                _activeSteps.value = stepsLog.toList()
+                            }
                         }
+                        if (cmd is ActionCommand.OpenTarget && isLiveTurn) {
+                            delay(900L)
+                        } else {
+                            delay(140L)
+                        }
+                    }
 
-                        if (outcome == "Landed") {
-                            _buddyMood.value = BuddyMood.DONE
-                            _buddyLabel.value = s.landed
-                            val finalSummary = answerText.ifBlank { stepsLog.lastOrNull()?.detail ?: s.landed }
-                            _plannerState.value = PlannerUiState.Success(finalSummary)
+                    if (outcome == "Landed") {
+                        _buddyMood.value = BuddyMood.DONE
+                        _buddyLabel.value = s.landed
+                        val doneSummary = commands.filterIsInstance<ActionCommand.Done>().lastOrNull()?.summary
+                        val cleanSpoken = lastSayText
+                            ?: doneSummary
+                            ?: stepsLog.lastOrNull { it.detail.isNotBlank() }?.detail
+                            ?: s.landed
+                        spokenSummary = cleanSpoken
+                        _liveDetailText.value = cleanSpoken
+                        val displaySummary = doneSummary ?: answerText.ifBlank { cleanSpoken }
+                        _plannerState.value = PlannerUiState.Success(displaySummary)
+                        if (isLiveTurn && !spokeViaSay) {
+                            voiceController.speakAndWait(cleanSpoken)
                         }
                     }
                 }
-            } catch (e: CancellationException) {
-                outcome = "Cancelled"
-                throw e
-            } catch (e: Exception) {
-                outcome = "Error"
-                _buddyMood.value = BuddyMood.ERROR
-                _buddyLabel.value = "Error"
-                val msg = Redact.scrub(e.localizedMessage ?: "Command failed.")
-                _plannerState.value = PlannerUiState.Error(msg)
-                stepsLog += HistoryStep(prompt, "Error", msg)
-            } finally {
-                _activeSteps.value = stepsLog.toList()
-                val finishedMs = System.currentTimeMillis()
-                val record = TaskRecord(
-                    id = UUID.randomUUID().toString(),
-                    prompt = prompt,
-                    mode = mode.label,
-                    providerId = provider.id,
-                    modelName = usedModel,
-                    startedAtEpochMs = startedMs,
-                    finishedAtEpochMs = finishedMs,
-                    outcome = outcome,
-                    answerText = answerText,
-                    routeLabel = routeLabel,
-                    clocks = SixClocks(
-                        seeMs = seeMs,
-                        sendMs = sendMs,
-                        thinkMs = thinkMs,
-                        actMs = actMs,
-                        appMs = if (actMs > 0) 35L else 0L,
-                        checkMs = 12L,
-                        waitedMs = waitedMs
-                    ),
-                    steps = stepsLog
-                )
-                val updated = listOf(record) + _history.value
-                _history.value = updated
-                storage.saveHistory(updated)
             }
+        } catch (e: CancellationException) {
+            outcome = "Cancelled"
+            throw e
+        } catch (e: Exception) {
+            outcome = "Error"
+            _buddyMood.value = BuddyMood.ERROR
+            _buddyLabel.value = "Error"
+            val msg = Redact.scrub(e.localizedMessage ?: "Command failed.")
+            _plannerState.value = PlannerUiState.Error(msg)
+            stepsLog += HistoryStep(prompt, "Error", msg)
+            if (isLiveTurn) {
+                val spokenErr = if (s.isBengali) "দুঃখিত, কাজটি করা যায়নি।" else "Sorry, that failed."
+                voiceController.speakAndWait(spokenErr)
+            }
+        } finally {
+            _activeSteps.value = stepsLog.toList()
+            val finishedMs = System.currentTimeMillis()
+            val record = TaskRecord(
+                id = UUID.randomUUID().toString(),
+                prompt = prompt,
+                mode = mode.label,
+                providerId = provider.id,
+                modelName = usedModel,
+                startedAtEpochMs = startedMs,
+                finishedAtEpochMs = finishedMs,
+                outcome = outcome,
+                answerText = answerText,
+                routeLabel = routeLabel,
+                clocks = SixClocks(
+                    seeMs = seeMs,
+                    sendMs = sendMs,
+                    thinkMs = thinkMs,
+                    actMs = actMs,
+                    appMs = if (actMs > 0) 35L else 0L,
+                    checkMs = 12L,
+                    waitedMs = waitedMs
+                ),
+                steps = stepsLog
+            )
+            val updated = listOf(record) + _history.value
+            _history.value = updated
+            storage.saveHistory(updated)
         }
+        return spokenSummary
     }
 
     private suspend fun awaitConfirmation(
@@ -561,9 +909,17 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
         return approved
     }
 
+    private fun shouldUseAccessibilityForCurrentScreen(svc: FreefallAccessibilityService?): Boolean {
+        if (svc == null) return false
+        if (!_targetSandboxOnly.value) return true
+        val pkg = activePackageName.value
+        val ownPkg = getApplication<Application>().packageName
+        return pkg.isNotBlank() && pkg != ownPkg
+    }
+
     private fun captureActiveElements(): Pair<String, List<ElementNode>> {
         val svc = FreefallAccessibilityService.current()
-        if (!_targetSandboxOnly.value && svc != null) {
+        if (shouldUseAccessibilityForCurrentScreen(svc) && svc != null) {
             val external = svc.inspectScreenElements()
             if (external.isNotEmpty()) {
                 val pkg = activePackageName.value.ifBlank { "External App" }
@@ -577,14 +933,19 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
         cmd: ActionCommand,
         mode: RunMode,
         elements: List<ElementNode>,
-        confirmed: Boolean
+        confirmed: Boolean,
+        isLiveTurn: Boolean = false
     ): String {
         if (cmd is ActionCommand.Note) {
             storage.upsertAppNote(cmd.app, cmd.body)
             return "Saved note for ${cmd.app}"
         }
         if (cmd is ActionCommand.Say) {
-            if (preferences.value.spokenRepliesEnabled) voiceController.speak(cmd.message)
+            if (isLiveTurn) {
+                voiceController.speakAndWait(cmd.message)
+            } else if (preferences.value.spokenRepliesEnabled) {
+                voiceController.speak(cmd.message)
+            }
             return cmd.message
         }
         if (cmd is ActionCommand.Done) {
@@ -621,9 +982,9 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
             return "[Guide] Highlighted ${cmd.raw}"
         }
 
-        // Real execution: AccessibilityService if external target selected & connected, otherwise Sandbox
+        // Real execution: AccessibilityService if external target or external screen active, otherwise Sandbox
         val svc = FreefallAccessibilityService.current()
-        if (!_targetSandboxOnly.value && svc != null) {
+        if (shouldUseAccessibilityForCurrentScreen(svc) && svc != null) {
             val ok = when (cmd) {
                 is ActionCommand.PressElement -> svc.clickElement(cmd.elementId)
                 is ActionCommand.TypeElement -> svc.typeInElement(cmd.elementId, cmd.text)
@@ -791,6 +1152,14 @@ class FreefallViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        liveResumeDeferred?.cancel()
+        liveLoopJob?.cancel()
+        activeTaskJob?.cancel()
+        LiveBubbleBus.onStopLive = null
+        LiveBubbleBus.onBubblePrimaryAction = null
+        LiveBubbleBus.onOpenApp = null
+        LiveBubbleBus.hide()
+        LiveVoiceForegroundService.stop(getApplication())
         voiceController.release()
     }
 }

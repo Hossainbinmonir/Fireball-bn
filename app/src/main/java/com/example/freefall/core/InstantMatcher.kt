@@ -19,6 +19,7 @@ object InstantCommandMatcher {
     private val pageScrollRegex = Regex("^scroll\\s+(up|down)\\s+(?:a\\s+|one\\s+)?page$")
     private val typeRegex = Regex("^(?:type|লিখুন|লিখো|টাইপ(?:\\s+করো| করুন)?)\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val openRegex = Regex("^(?:open|খুলুন|খোলো)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val openSuffixBnRegex = Regex("^(.+?)\\s+(?:খুলুন|খোলো|চালু\\s+করো|চালু\\s+করুন|ওপেন\\s+করো|ওপেন\\s+করুন|এ\\s+যাও|এ\\s+যান|যাও|যান)$", RegexOption.IGNORE_CASE)
     private val elementIdRegex = Regex("^(?:press|tap|click)\\s+#(\\d+)$", RegexOption.IGNORE_CASE)
     private val tapLabelRegex = Regex(
         "^(?:tap|click|press|select|hit|চাপুন|চাপো|ক্লিক(?:\\s+করো| করুন)?)\\s+(?:the\\s+)?(.+?)(?:\\s+(?:button|বাটন|বাটনে))?$",
@@ -46,7 +47,7 @@ object InstantCommandMatcher {
             }
         }
 
-        if (lower in setOf("নিচে স্ক্রল", "নিচে যান", "নিচে যাও", "স্ক্রল ডাউন", "নিচে নামুন")) {
+        if (lower in setOf("নিচে স্ক্রল", "নিচে স্ক্রল করো", "নিচে স্ক্রল করুন", "নিচে যান", "নিচে যাও", "স্ক্রল ডাউন", "নিচে নামুন", "নিচে নামো")) {
             rememberScroll(-260, nowMs)
             return InstantResult(
                 commands = listOf(ActionCommand.Scroll(500, 500, 0, -260, "scroll 0 -260")),
@@ -55,7 +56,7 @@ object InstantCommandMatcher {
             )
         }
 
-        if (lower in setOf("উপরে স্ক্রল", "উপরে যান", "উপরে যাও", "স্ক্রল আপ", "উপরে উঠুন")) {
+        if (lower in setOf("উপরে স্ক্রল", "উপরে স্ক্রল করো", "উপরে স্ক্রল করুন", "উপরে যান", "উপরে যাও", "স্ক্রল আপ", "উপরে উঠুন", "উপরে ওঠো")) {
             rememberScroll(260, nowMs)
             return InstantResult(
                 commands = listOf(ActionCommand.Scroll(500, 500, 0, 260, "scroll 0 260")),
@@ -89,11 +90,11 @@ object InstantCommandMatcher {
         }
 
         when (lower) {
-            "go back", "back", "navigate back", "পিছনে যান", "পেছনে যান", "ব্যাক" -> return InstantResult(
+            "go back", "back", "navigate back", "পিছনে যান", "পেছনে যান", "পিছনে যাও", "পেছনে যাও", "ব্যাক", "ব্যাক করো", "ব্যাক করুন" -> return InstantResult(
                 commands = listOf(ActionCommand.KeyPress("android_back", "press android_back")),
                 description = "Navigate back"
             )
-            "go home", "home", "home screen", "হোম", "হোম স্ক্রিন" -> return InstantResult(
+            "go home", "home", "home screen", "হোম", "হোম স্ক্রিন", "হোমে যাও", "হোমে যান" -> return InstantResult(
                 commands = listOf(ActionCommand.KeyPress("android_home", "press android_home")),
                 description = "Go to Home screen"
             )
@@ -169,6 +170,16 @@ object InstantCommandMatcher {
         openRegex.matchEntire(normalized)?.let { m ->
             val target = m.groupValues[1].trim().removeSurrounding("\"")
             if (target.isNotEmpty() && target.split(" ").size <= 4) {
+                return InstantResult(
+                    commands = listOf(ActionCommand.OpenTarget(target, "open \"$target\"")),
+                    description = "Open $target"
+                )
+            }
+        }
+
+        openSuffixBnRegex.matchEntire(normalized)?.let { m ->
+            val target = m.groupValues[1].trim().removeSurrounding("\"")
+            if (target.isNotEmpty() && target.split(" ").size <= 3 && !target.contains("নিচে") && !target.contains("উপরে") && !target.contains("পিছনে") && !target.contains("পেছনে") && !target.contains("হোম")) {
                 return InstantResult(
                     commands = listOf(ActionCommand.OpenTarget(target, "open \"$target\"")),
                     description = "Open $target"

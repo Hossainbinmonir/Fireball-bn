@@ -37,12 +37,16 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -112,11 +116,22 @@ private fun FreefallRootApp(vm: FreefallViewModel) {
     val sandbox by vm.sandbox.collectAsStateWithLifecycle()
     val keyVerifyStatus by vm.keyVerifyStatus.collectAsStateWithLifecycle()
     val isListeningVoice by vm.voiceController.isListening.collectAsStateWithLifecycle()
+    val isSpeaking by vm.isSpeaking.collectAsStateWithLifecycle()
     val partialTranscript by vm.voiceController.partialTranscript.collectAsStateWithLifecycle()
     val voiceError by vm.voiceController.voiceError.collectAsStateWithLifecycle()
     val ttsSupportNote by vm.voiceController.ttsSupportNote.collectAsStateWithLifecycle()
 
     val appStrings = if (prefs.uiLanguage == "en") EnglishStrings else BengaliStrings
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     CompositionLocalProvider(LocalStrings provides appStrings) {
         FreefallTheme(highContrast = prefs.highContrast) {
@@ -240,6 +255,7 @@ private fun FreefallRootApp(vm: FreefallViewModel) {
                                         drawAnnotations = drawAnnotations,
                                         sandbox = sandbox,
                                         isListeningVoice = isListeningVoice,
+                                        isSpeaking = isSpeaking,
                                         partialTranscript = partialTranscript,
                                         voiceError = voiceError,
                                         onCommandInputChange = vm::updateCommandInput,

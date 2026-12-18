@@ -71,9 +71,17 @@ object LocalDecider {
             ) to "তালিকা স্ক্রল করা হয়েছে।"
         }
 
+        if (lower in setOf("হ্যালো", "হাই", "সালাম", "আসসালামু আলাইকুম", "কেমন আছো", "কেমন আছেন", "hello", "hi", "hey", "how are you", "তুমি কি করতে পারো", "সাহায্য")) {
+            val reply = "হ্যালো! আমি প্রস্তুত আছি—বলুন কোন অ্যাপে যাব বা কী করতে হবে?"
+            return listOf(
+                ActionCommand.Say(reply, "say \"$reply\""),
+                ActionCommand.Done(reply, "done \"$reply\"")
+            ) to reply
+        }
+
         return listOf(
             ActionCommand.Inspect("screen", "inspect screen"),
-            ActionCommand.Say("দৃশ্যমান এলিমেন্টের সাথে সরাসরি মিল পাওয়া যায়নি। জটিল কাজের জন্য Gemini (Firebase AI) ব্যবহার করুন।", "say \"No offline match.\"")
+            ActionCommand.Say("দৃশ্যমান এলিমেন্টের সাথে সরাসরি মিল পাওয়া যায়নি। জটিল বা কথোপকথনের কাজের জন্য Groq, Grok বা Custom AI ব্যবহার করুন।", "say \"No offline match.\"")
         ) to "দৃশ্যমান ${elements.size}টি এলিমেন্টের মধ্যে সরাসরি মিল পাওয়া যায়নি।"
     }
 

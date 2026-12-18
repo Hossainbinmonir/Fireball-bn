@@ -1,7 +1,11 @@
 package com.example.freefall.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
@@ -29,7 +33,9 @@ import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -48,6 +55,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -58,6 +70,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.freefall.core.BuddyMood
 import com.example.freefall.core.ConfirmPrompt
 import com.example.freefall.core.DrawAnnotation
@@ -89,6 +104,7 @@ fun CommandCenterScreen(
     drawAnnotations: List<DrawAnnotation>,
     sandbox: SandboxState,
     isListeningVoice: Boolean,
+    isSpeaking: Boolean = false,
     partialTranscript: String,
     voiceError: String?,
     onCommandInputChange: (String) -> Unit,
@@ -111,11 +127,29 @@ fun CommandCenterScreen(
 ) {
     val s = LocalStrings.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val focusManager = LocalFocusManager.current
+    var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canDrawOverlays = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) onStartMic()
+    }
+    val livePermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micOk) onToggleLive(true)
     }
 
     val isBusy = buddyMood == BuddyMood.THINKING || buddyMood == BuddyMood.WORKING
@@ -202,6 +236,139 @@ fun CommandCenterScreen(
                 }
             }
 
+            if (isLiveActive) {
+                val liveStatusText = when {
+                    isSpeaking -> s.liveHudSpeaking
+                    isListeningVoice -> s.liveHudListening
+                    else -> s.liveHudThinking
+                }
+                val liveAccent = when {
+                    isSpeaking -> FreefallColors.Landed
+                    isListeningVoice -> FreefallColors.Sky
+                    else -> FreefallColors.Canopy
+                }
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = liveAccent.copy(alpha = 0.13f),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("live_voice_hud_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = liveAccent,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isSpeaking) Icons.Rounded.RecordVoiceOver else Icons.Rounded.GraphicEq,
+                                    contentDescription = s.liveHudTitle,
+                                    tint = Color.White,
+                                    modifier = Modifier.padding(9.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = s.liveHudTitle,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = liveAccent
+                                )
+                                Text(
+                                    text = liveStatusText,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                            Button(
+                                onClick = { onToggleLive(false) },
+                                colors = ButtonDefaults.buttonColors(containerColor = FreefallColors.Cutaway),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("live_stop_button")
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(s.liveHudStopBtn, color = Color.White)
+                            }
+                        }
+                        if (partialTranscript.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "\"$partialTranscript\"",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = s.liveHudHints,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val bubbleReady = accessibilityConnected || canDrawOverlays
+                        if (bubbleReady) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Visibility,
+                                    contentDescription = null,
+                                    tint = FreefallColors.Landed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = s.bubbleActiveNotice,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = FreefallColors.Landed
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = s.bubblePermissionNotice,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = FreefallColors.Hold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val intent = Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        ).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        runCatching { context.startActivity(intent) }
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("enable_bubble_overlay_button")
+                                ) {
+                                    Text(s.bubbleEnableBtn)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             SingleChoiceSegmentedButtonRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -274,7 +441,36 @@ fun CommandCenterScreen(
                             Spacer(Modifier.width(6.dp))
                             Switch(
                                 checked = isLiveActive,
-                                onCheckedChange = onToggleLive,
+                                onCheckedChange = { enable ->
+                                    if (!enable) {
+                                        onToggleLive(false)
+                                    } else {
+                                        val micGranted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        val notifNeeded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                            ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.POST_NOTIFICATIONS
+                                            ) != PackageManager.PERMISSION_GRANTED
+                                        when {
+                                            !micGranted && notifNeeded -> livePermissionsLauncher.launch(
+                                                arrayOf(
+                                                    Manifest.permission.RECORD_AUDIO,
+                                                    Manifest.permission.POST_NOTIFICATIONS
+                                                )
+                                            )
+                                            !micGranted -> livePermissionsLauncher.launch(
+                                                arrayOf(Manifest.permission.RECORD_AUDIO)
+                                            )
+                                            notifNeeded -> livePermissionsLauncher.launch(
+                                                arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+                                            )
+                                            else -> onToggleLive(true)
+                                        }
+                                    }
+                                },
                                 modifier = Modifier.testTag("live_mode_switch")
                             )
                         }

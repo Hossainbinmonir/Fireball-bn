@@ -6,12 +6,19 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.freefall.core.ElementNode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 
 /**
@@ -20,10 +27,25 @@ import java.lang.ref.WeakReference
  */
 class FreefallAccessibilityService : AccessibilityService() {
 
+    private var serviceScope: CoroutineScope? = null
+    private var bubbleJob: Job? = null
+    private var bubbleOverlay: FloatingBubbleOverlay? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instanceRef = WeakReference(this)
         _isConnected.value = true
+
+        serviceScope?.cancel()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        serviceScope = scope
+        val overlay = FloatingBubbleOverlay(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+        bubbleOverlay = overlay
+        bubbleJob = scope.launch {
+            LiveBubbleBus.state.collect { state ->
+                overlay.showOrUpdate(state)
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -37,7 +59,22 @@ class FreefallAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         _isConnected.value = false
         instanceRef = null
+        bubbleJob?.cancel()
+        bubbleJob = null
+        bubbleOverlay?.hide()
+        bubbleOverlay = null
+        serviceScope?.cancel()
+        serviceScope = null
         return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        bubbleJob?.cancel()
+        bubbleOverlay?.hide()
+        bubbleOverlay = null
+        serviceScope?.cancel()
+        serviceScope = null
+        super.onDestroy()
     }
 
     fun inspectScreenElements(): List<ElementNode> {

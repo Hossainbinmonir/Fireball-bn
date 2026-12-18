@@ -151,9 +151,21 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         memoryFacts: List<String>,
         appNotes: List<AppNote>,
         responseLanguage: String = "bn",
+        recentConversation: List<Pair<String, String>> = emptyList(),
+        isLiveConversation: Boolean = false,
         onStreamChunk: (String) -> Unit
     ): PlanOutcome {
-        val prompt = buildPlannerPrompt(goal, mode, elements, appLabel, memoryFacts, appNotes, responseLanguage)
+        val prompt = buildPlannerPrompt(
+            goal = goal,
+            mode = mode,
+            elements = elements,
+            appLabel = appLabel,
+            memoryFacts = memoryFacts,
+            appNotes = appNotes,
+            responseLanguage = responseLanguage,
+            recentConversation = recentConversation,
+            isLiveConversation = isLiveConversation
+        )
         return when (provider) {
             ProviderKind.DEMO -> buildDemoPlan(goal, mode, elements)
             ProviderKind.LOCAL_HEURISTIC -> {
@@ -230,11 +242,28 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         customBaseUrl: String,
         ollamaUrl: String,
         responseLanguage: String = "bn",
+        recentConversation: List<Pair<String, String>> = emptyList(),
+        isLiveConversation: Boolean = false,
         onStreamText: (String) -> Unit
     ): Pair<String, String> {
         val langInstruction = if (responseLanguage == "bn") "Bengali (বাংলা)" else "English"
         val contextBlock = buildScreenSummary(appLabel, elements)
-        val prompt = "ResponseLanguage: $langInstruction\nQuestion: $question\n\n$contextBlock"
+        val prompt = buildString {
+            appendLine("ResponseLanguage: $langInstruction")
+            if (isLiveConversation) {
+                appendLine("LiveVoiceCompanion: true — Keep your spoken answer warm, direct, and concise (1 to 3 short sentences) as in a real-time Skydive voice conversation.")
+            }
+            if (recentConversation.isNotEmpty()) {
+                appendLine("Recent Live Conversation:")
+                recentConversation.takeLast(4).forEach { (u, a) ->
+                    appendLine("- User: $u")
+                    if (a.isNotBlank()) appendLine("  Assistant: $a")
+                }
+            }
+            appendLine("Question: $question")
+            appendLine()
+            append(contextBlock)
+        }
 
         return when (provider) {
             ProviderKind.DEMO, ProviderKind.LOCAL_HEURISTIC -> {
@@ -636,12 +665,28 @@ class AiPlannerRepository(private val storage: FreefallStorage) {
         appLabel: String,
         memoryFacts: List<String>,
         appNotes: List<AppNote>,
-        responseLanguage: String
+        responseLanguage: String,
+        recentConversation: List<Pair<String, String>> = emptyList(),
+        isLiveConversation: Boolean = false
     ): String {
         val langLabel = if (responseLanguage == "bn") "Bengali (বাংলা)" else "English"
         val sb = StringBuilder()
         sb.appendLine("Mode: ${mode.name}")
         sb.appendLine("ResponseLanguage: $langLabel")
+        if (isLiveConversation) {
+            sb.appendLine(
+                "LiveVoiceCompanion: true — Act like a warm, helpful Skydive hands-free voice assistant. " +
+                    "Always include a natural, concise `say \"...\"` explaining what you are doing or answering in ResponseLanguage. " +
+                    "If the user is asking a question, chatting, or greeting you without needing a screen action, output ONLY `say \"<reply>\"` and `done \"<reply>\"`."
+            )
+        }
+        if (recentConversation.isNotEmpty()) {
+            sb.appendLine("Recent Live Conversation:")
+            recentConversation.takeLast(4).forEach { (u, a) ->
+                sb.appendLine("- User: $u")
+                if (a.isNotBlank()) sb.appendLine("  Assistant: $a")
+            }
+        }
         sb.appendLine("Goal: $goal")
         if (memoryFacts.isNotEmpty()) {
             sb.appendLine("User memory: ${memoryFacts.take(6).joinToString("; ")}")
